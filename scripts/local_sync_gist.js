@@ -93,6 +93,15 @@ async function syncFromGist() {
                             updated = true;
                         }
 
+                        // 同步社会实践平台 JSESSIONID
+                        if (content.social_jsessionid && content.social_jsessionid !== envData.social_jsessionid) {
+                            envData.social_jsessionid = content.social_jsessionid;
+                            console.log("✅ social_jsessionid updated from Gist");
+                            updated = true;
+                        } else if (!content.social_jsessionid) {
+                            console.log("ℹ️ social_jsessionid not present in Gist (跳过)");
+                        }
+
                         if (updated) {
                             saveEnv(envData);
                         } else {

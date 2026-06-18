@@ -1,16 +1,17 @@
 /*
- * 脚本名称：北理工第二课堂-获取Token
+ * 脚本名称：北理工第二课堂 & 社会实践平台-获取Token/Cookie
  * 作者：Gemini for User
- * 描述：监听第二课堂小程序的网络请求，自动提取并保存 Token 和 Headers。
+ * 描述：监听第二课堂小程序和社会实践平台的网络请求，自动提取并保存 Token、JSESSIONID 和 Headers。
  * 
  * [rewrite_local]
  * ^https:\/\/qcbldekt\.bit\.edu\.cn\/api\/user\/info url script-request-header https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/dekt_cookie.js
+ * ^https:\/\/xsshsj\.bit\.edu\.cn\/ url script-request-header https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/dekt_cookie.js
  * 
  * [mitm]
- * hostname = qcbldekt.bit.edu.cn
+ * hostname = qcbldekt.bit.edu.cn, xsshsj.bit.edu.cn
  * */
 
-const $ = new Env("北理工第二课堂-获取Token");
+const $ = new Env("北理工第二课堂 & 社会实践-获取Token/Cookie");
 
 // 统一时间戳日志工具
 function _nowTs() {
@@ -35,6 +36,7 @@ function notify(title, subtitle = "", body = "", options = {}) {
 const CONFIG = {
     tokenKey: "bit_sc_token",
     userIdKey: "bit_sc_user_id",
+    socialJsessionidKey: "social_jsessionid",
     debugKey: "bit_sc_debug",
     githubTokenKey: "bit_sc_github_token",
     gistIdKey: "bit_sc_gist_id",
@@ -54,54 +56,159 @@ const CONFIG = {
 
 async function getCookie() {
     const isDebug = $.getdata(CONFIG.debugKey) === "true";
+    const url = $request.url;
     
-    // 调试日志，可以在 QX 日志中查看是否触发
-    if (isDebug) console.log(`[${$.name}] 检测到请求: ${$request.url}`);
+    if (isDebug) console.log(`[${$.name}] 检测到请求: ${url}`);
     
-    if ($request.headers) {
-        const auth = $request.headers['Authorization'] || $request.headers['authorization'];
-        const referer = $request.headers['Referer'] || $request.headers['referer'];
+    if (!$request.headers) return;
 
-        // 打印头部信息以便调试
-        if (isDebug) console.log(`[Debug] Auth: ${auth ? '存在' : '缺失'}, Referer: ${referer ? '存在' : '缺失'}`);
-
-        // 必须同时存在 Authorization 和 Referer 才认为是有效请求
-        if (auth && referer) {
-            const oldToken = $.getdata(CONFIG.tokenKey);
-            const parsedUserId = deriveUserId(auth);
-            
-            if (oldToken !== auth) {
-                // 检查 Gist 上的 Token
-                const gistResult = await getGist();
-                const gistToken = gistResult && gistResult.ok && gistResult.data ? gistResult.data.token : null;
-                if (gistResult && gistResult.failed) {
-                    notify($.name, "获取 Gist 失败", gistResult.message || "无法获取远端数据，请检查配置或网络", { force: true });
-                }
-
-                if (gistToken === auth) {
-                    // Token 与 Gist 一致，仅更新本地
-                    $.setdata(auth, CONFIG.tokenKey);
-                    if (parsedUserId) $.setdata(parsedUserId, CONFIG.userIdKey);
-                    log(`Token与Gist一致，更新本地缓存，不发送通知`);
-                } else {
-                    // Token 不一致，更新本地和 Gist
-                    $.setdata(auth, CONFIG.tokenKey);
-                    if (parsedUserId) $.setdata(parsedUserId, CONFIG.userIdKey);
-                    
+    // ========== 社会实践平台：提取 JSESSIONID ==========
+    if (url.includes('xsshsj.bit.edu.cn')) {
+        const cookie = $request.headers['Cookie'] || $request.headers['cookie'] || '';
+        if (cookie) {
+            const match = cookie.match(/JSESSIONID=([^;]+)/);
+            if (match) {
+                const jsessionId = match[1];
+                const oldJsessionid = $.getdata(CONFIG.socialJsessionidKey);
+                if (oldJsessionid !== jsessionId) {
+                    $.setdata(jsessionId, CONFIG.socialJsessionidKey);
+                    log(`[社会实践] JSESSIONID 已更新`);
                     // 同步到 Gist
-                    const gistOk = await updateGist(auth, parsedUserId);
-                    if (!gistOk) {
-                        notify($.name, "Gist 同步失败", "Token 未能同步到 GitHub Gist，请查看日志", { force: true });
-                    }
-                    log(`Token 已更新`);
+                    await syncToGist();
+                } else {
+                    if (isDebug) log(`[社会实践] JSESSIONID 未变化，跳过`);
                 }
             } else {
-                if (isDebug) log(`Token 未变化，跳过通知`);
+                if (isDebug) log(`[社会实践] 请求中未找到 JSESSIONID`);
+            }
+        }
+        return;
+    }
+
+    // ========== 第二课堂：提取 Token ==========
+    const auth = $request.headers['Authorization'] || $request.headers['authorization'];
+    const referer = $request.headers['Referer'] || $request.headers['referer'];
+
+    if (isDebug) console.log(`[Debug] Auth: ${auth ? '存在' : '缺失'}, Referer: ${referer ? '存在' : '缺失'}`);
+
+    // 必须同时存在 Authorization 和 Referer 才认为是有效请求
+    if (auth && referer) {
+        const oldToken = $.getdata(CONFIG.tokenKey);
+        const parsedUserId = deriveUserId(auth);
+        
+        if (oldToken !== auth) {
+            // 检查 Gist 上的 Token
+            const gistResult = await getGist();
+            const gistToken = gistResult && gistResult.ok && gistResult.data ? gistResult.data.token : null;
+            if (gistResult && gistResult.failed) {
+                notify($.name, "获取 Gist 失败", gistResult.message || "无法获取远端数据，请检查配置或网络", { force: true });
+            }
+
+            if (gistToken === auth) {
+                // Token 与 Gist 一致，仅更新本地
+                $.setdata(auth, CONFIG.tokenKey);
+                if (parsedUserId) $.setdata(parsedUserId, CONFIG.userIdKey);
+                log(`Token与Gist一致，更新本地缓存，不发送通知`);
+            } else {
+                // Token 不一致，更新本地和 Gist
+                $.setdata(auth, CONFIG.tokenKey);
+                if (parsedUserId) $.setdata(parsedUserId, CONFIG.userIdKey);
+                
+                // 同步到 Gist
+                const gistOk = await updateGist(auth, parsedUserId);
+                if (!gistOk) {
+                    notify($.name, "Gist 同步失败", "Token 未能同步到 GitHub Gist，请查看日志", { force: true });
+                }
+                log(`Token 已更新`);
             }
         } else {
-            if (isDebug) log(`缺少必要Header，跳过`);
+            if (isDebug) log(`Token 未变化，跳过通知`);
         }
+    } else {
+        if (isDebug) log(`缺少必要Header，跳过`);
     }
+}
+
+// 仅同步 JSESSIONID 到 Gist（不更新 Token）
+async function syncToGist() {
+    const jsessionId = $.getdata(CONFIG.socialJsessionidKey);
+    const githubToken = $.getdata(CONFIG.githubTokenKey);
+    const gistId = $.getdata(CONFIG.gistIdKey);
+    const filename = $.getdata(CONFIG.gistFileNameKey) || "bit_cookies.json";
+
+    if (!githubToken || !gistId) {
+        log(`[社会实践] Gist 配置缺失，跳过同步`);
+        return;
+    }
+
+    // 读取 Gist 现有内容
+    const gistResult = await getGist();
+    const existingData = gistResult && gistResult.ok && gistResult.data ? gistResult.data : {};
+
+    // 合并 social_jsessionid
+    existingData.social_jsessionid = jsessionId;
+    existingData.updated_at = new Date().toISOString();
+
+    // 读取 BoxJS 配置
+    const boxjsConfig = {
+        blacklist: $.getdata("bit_sc_blacklist"),
+        signup_list: $.getdata("bit_sc_signup_list"),
+        pickup_mode: $.getdata("bit_sc_pickup_mode"),
+        filter_college: $.getdata("bit_sc_filter_college"),
+        filter_grade: $.getdata("bit_sc_filter_grade"),
+        filter_type: $.getdata("bit_sc_filter_type"),
+        auto_sign_all: $.getdata("bit_sc_auto_sign_all"),
+        runtime_sign_ids: $.getdata("bit_sc_runtime_sign_ids")
+    };
+
+    const content = JSON.stringify({
+        token: existingData.token || null,
+        user_id: existingData.user_id || null,
+        social_jsessionid: jsessionId,
+        updated_at: existingData.updated_at,
+        boxjs: boxjsConfig
+    }, null, 2);
+
+    const url = `https://api.github.com/gists/${gistId}`;
+    const headers_req = {
+        "Authorization": `token ${githubToken}`,
+        "User-Agent": "BIT-DEKT-Script",
+        "Accept": "application/vnd.github.v3+json",
+        "Content-Type": "application/json"
+    };
+    const body = JSON.stringify({
+        files: {
+            [filename]: { content: content }
+        }
+    });
+
+    const myRequest = {
+        url, method: "PATCH",
+        headers: headers_req,
+        body: body
+    };
+
+    return new Promise((resolve) => {
+        if ($.isQuanX) {
+            $task.fetch(myRequest).then(
+                response => {
+                    if (response.statusCode >= 200 && response.statusCode < 300) {
+                        log(`[社会实践] JSESSIONID 同步到 Gist 成功`);
+                        resolve(true);
+                    } else {
+                        log(`[社会实践] JSESSIONID 同步到 Gist 失败: ${response.statusCode}`);
+                        resolve(false);
+                    }
+                },
+                reason => {
+                    log(`[社会实践] JSESSIONID 同步到 Gist 出错: ${reason.error}`);
+                    resolve(false);
+                }
+            );
+        } else {
+            resolve(false);
+        }
+    });
 }
 
 async function getGist() {
@@ -182,9 +289,13 @@ async function updateGist(token, userId) {
         runtime_sign_ids: $.getdata("bit_sc_runtime_sign_ids")
     };
 
+    // 保留已有的 social_jsessionid（如果存在）
+    const existingJsessionId = $.getdata(CONFIG.socialJsessionidKey);
+
     const content = JSON.stringify({
         token: token,
         user_id: userId || null,
+        social_jsessionid: existingJsessionId || null,
         updated_at: new Date().toISOString(),
         boxjs: boxjsConfig
     }, null, 2);

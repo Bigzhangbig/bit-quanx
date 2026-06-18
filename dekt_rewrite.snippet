@@ -1,10 +1,11 @@
-#!name = 北理工第二课堂Token获取
-#!desc = 用于获取北理工第二课堂的Token，需在MITM中添加主机名 qcbldekt.bit.edu.cn
+#!name = 北理工第二课堂 & 社会实践 Token/Cookie 获取
+#!desc = 用于获取北理工第二课堂 Token 和社会实践 JSESSIONID，需在 MITM 中添加主机名 qcbldekt.bit.edu.cn, xsshsj.bit.edu.cn
 #!author = Bigzhangbig
 #!homepage = https://github.com/Bigzhangbig/bit-dekt-quanx
 
 #[rewrite_local]
 ^https:\/\/qcbldekt\.bit\.edu\.cn\/api\/user\/info url script-request-header https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_cookie.js
+^https:\/\/xsshsj\.bit\.edu\.cn\/ url script-request-header https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_cookie.js
 
 #[mitm]
-hostname = qcbldekt.bit.edu.cn
+hostname = qcbldekt.bit.edu.cn, xsshsj.bit.edu.cn
