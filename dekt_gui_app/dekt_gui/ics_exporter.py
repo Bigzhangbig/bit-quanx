@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html import unescape
 import re
 from typing import TYPE_CHECKING
@@ -21,12 +21,10 @@ def _datetime_to_ics(dt: datetime | None) -> str:
     if not dt:
         return ""
     
-    # 将本地时间转换为UTC (中国时区为UTC+8)
-    # 注意：这里简单处理，假设输入是本地时间（北京时间）
-    # 转换为UTC需要减去8小时
-    from datetime import timedelta
-    utc_dt = dt - timedelta(hours=8)
-    return utc_dt.strftime("%Y%m%dT%H%M%SZ")
+    # Naive campus timestamps are Beijing local time; respect an explicit zone.
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _escape_text(text: str | None) -> str:
@@ -64,6 +62,7 @@ def _to_plain_text(text: str | None) -> str:
 def export_events_to_ics(
     events: list[CalendarEvent],
     title: str = "DEKT日历",
+    *, include_contacts: bool = False,
 ) -> str:
     """将CalendarEvent列表导出为ICS格式字符串。
     
@@ -72,6 +71,7 @@ def export_events_to_ics(
     Args:
         events: CalendarEvent对象列表
         title: 日历标题
+        include_contacts: 仅个人使用时显式包含联系人和电话
     
     Returns:
         ICS格式的字符串
@@ -96,15 +96,12 @@ def export_events_to_ics(
         lines.append("BEGIN:VEVENT")
         
         # 唯一标识符
-        uid_title = _to_plain_text(event.title)
-        uid_title = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff_-]+", "-", uid_title).strip("-")
-        if not uid_title:
-            uid_title = "event"
-        uid = f"{event.id}-{uid_title}-{uuid.uuid4().hex[:8]}@dekt.local"
+        event_key = str(event.id) if event.id else f"{event.title}|{_datetime_to_ics(event.start_time)}"
+        uid = f"{uuid.uuid5(uuid.NAMESPACE_URL, 'dekt:' + event_key)}@dekt.local"
         lines.append(f"UID:{uid}")
         
         # 时间戳
-        created_time = datetime.now()
+        created_time = datetime.now(timezone.utc)
         lines.append(f"DTSTAMP:{_datetime_to_ics(created_time)}")
         
         # 事件标题
@@ -141,7 +138,7 @@ def export_events_to_ics(
                 duration_str = f"{event.duration}分钟"
             description_parts.append(f"时长: {duration_str}")
         
-        if event.contact_name or event.contact_phone:
+        if include_contacts and (event.contact_name or event.contact_phone):
             contact_info = event.contact_name or ""
             if event.contact_phone:
                 contact_info = f"{contact_info}({event.contact_phone})" if contact_info else event.contact_phone
@@ -162,13 +159,14 @@ def export_events_to_ics(
     # ICS尾部
     lines.append("END:VCALENDAR")
     
-    return "\n".join(lines)
+    return "\r\n".join(lines) + "\r\n"
 
 
 def export_events_to_ics_file(
     events: list[CalendarEvent],
     file_path: str,
     title: str = "DEKT日历",
+    *, include_contacts: bool = False,
 ) -> bool:
     """将CalendarEvent列表导出为ICS文件。
     
@@ -176,13 +174,14 @@ def export_events_to_ics_file(
         events: CalendarEvent对象列表
         file_path: 输出文件路径
         title: 日历标题
+        include_contacts: 仅个人使用时显式包含联系人和电话
     
     Returns:
         是否成功
     """
     try:
-        content = export_events_to_ics(events, title)
-        with open(file_path, "w", encoding="utf-8") as f:
+        content = export_events_to_ics(events, title, include_contacts=include_contacts)
+        with open(file_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
         return True
     except Exception as e:

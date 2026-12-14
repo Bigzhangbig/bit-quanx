@@ -396,8 +396,19 @@ class CalendarMixin:
         if not file_path:
             return
 
-        # 导出
-        ok = export_events_to_ics_file(events, file_path, "DEKT活动日历")
+        include_contacts = False
+        if any(event.contact_name or event.contact_phone for event in events):
+            choice = QMessageBox.question(
+                self, "导出联系人", "是否将联系人和电话写入日历？如用于分享，请选择“否”。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.No,
+            )
+            if choice == QMessageBox.StandardButton.Cancel:
+                return
+            include_contacts = choice == QMessageBox.StandardButton.Yes
+        ok = export_events_to_ics_file(
+            events, file_path, "DEKT活动日历", include_contacts=include_contacts
+        )
         if ok:
             self._set_status(f"ICS文件已导出: {file_path}")
             QMessageBox.information(self, "成功", "ICS文件导出成功")
