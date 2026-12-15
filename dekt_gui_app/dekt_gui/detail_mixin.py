@@ -98,7 +98,9 @@ class DetailMixin:
         return "按活动要求完成提交"
 
     def _enroll_status_text(self: Any, course_obj: dict[str, Any]) -> str:
-        # 优先读取显式状态字段。
+        # 专用查询已失败时，避免回退到可能过期的列表/详情标记。
+        if "__enrolled" in course_obj and course_obj["__enrolled"] is None:
+            return "未知"
         for key in ["__enrolled", "is_sign", "is_apply", "enrolled", "applied"]:
             if key not in course_obj:
                 continue

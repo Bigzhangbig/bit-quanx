@@ -30,9 +30,8 @@ from .api_client import (
     apply_course,
     cancel_course,
     get_course_detail,
-    get_user_id,
+    get_course_enrollment,
     list_courses,
-    list_my_course_ids,
 )
 from .constants import CATEGORIES, STATUS_MAP
 from .worker import Worker
@@ -158,16 +157,11 @@ class MonitorMixin:
         course_id: int,
         insecure: bool,
     ) -> tuple[bool, str]:
-        ok, msg, enrolled_ids = list_my_course_ids(
-            token=token,
-            limit=300,
-            timeout=12.0,
-            insecure_tls=insecure,
-        )
-        if not ok:
-            return False, f"预检查失败: {msg}"
-
-        is_enrolled = course_id in enrolled_ids
+        if action not in {"signup", "cancel"}:
+            return False, f"未知操作: {action}"
+        ok, msg, is_enrolled = get_course_enrollment(token, course_id, 12.0, insecure)
+        if not ok or is_enrolled is None:
+            return False, f"预检查失败，未执行操作: {msg}"
 
         if action == "signup":
             if is_enrolled:
@@ -185,18 +179,9 @@ class MonitorMixin:
             if not is_enrolled:
                 return False, f"课程 {course_id} 未报名"
 
-            ok_uid, user_id, uid_msg = get_user_id(
-                token=token,
-                timeout=12.0,
-                insecure_tls=insecure,
-            )
-            if not ok_uid:
-                return False, f"获取 user_id 失败：{uid_msg}"
-
             ok_cancel, cancel_msg = cancel_course(
                 token=token,
                 course_id=course_id,
-                user_id=int(user_id),
                 timeout=12.0,
                 insecure_tls=insecure,
             )
@@ -238,16 +223,12 @@ class MonitorMixin:
                 if isinstance(nested_obj, dict):
                     merged.update(nested_obj)
 
-        # 详情接口常不返回 is_sign，补一次"我的活动"预检查，避免报名状态显示未知。
-        if "__enrolled" not in merged:
-            ok_ids, _ids_msg, enrolled_ids = list_my_course_ids(
-                token=token,
-                limit=300,
-                timeout=12.0,
-                insecure_tls=insecure,
-            )
-            if ok_ids:
-                merged["__enrolled"] = course_id in enrolled_ids
+        # 个人状态和活动阶段独立。查询失败时不根据列表缺项推断未报名。
+        ok_status, _status_msg, enrolled = get_course_enrollment(token, course_id, 12.0, insecure)
+        if ok_status and enrolled is not None:
+            merged["__enrolled"] = enrolled
+        else:
+            merged["__enrolled"] = None
 
         # 仅在点进课程详情时预加载该课程封面，避免列表页并发抢网络。
         cover_url = self._normalize_media_url(self._cover_url(merged))

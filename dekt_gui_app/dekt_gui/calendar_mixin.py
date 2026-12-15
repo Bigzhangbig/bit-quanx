@@ -27,7 +27,7 @@ from .api_client import (
     cancel_course,
     get_checkin_info,
     get_course_detail,
-    get_user_id,
+    get_course_enrollment,
     list_courses,
     list_my_course_ids,
     list_my_courses,
@@ -177,11 +177,19 @@ class CalendarMixin:
 
         self._set_status(f"正在报名活动 {course_id}...")
         insecure = self.tls_insecure_checkbox.isChecked()
-        worker = Worker(apply_course, token, course_id, DEFAULT_TEMPLATE_ID, 12.0, insecure)
+        worker = Worker(self._do_signup_course, token, course_id, insecure)
         worker.signals.done.connect(
             lambda result: self._on_calendar_action_result("报名", course_id, result)
         )
         self.pool.start(worker)
+
+    def _do_signup_course(self: Any, token: str, course_id: int, insecure: bool) -> tuple[bool, str]:
+        ok, msg, enrolled = get_course_enrollment(token, course_id, 12.0, insecure)
+        if not ok or enrolled is None:
+            return False, f"预检查失败，未报名: {msg}"
+        if enrolled:
+            return False, "已报名"
+        return apply_course(token, course_id, DEFAULT_TEMPLATE_ID, 12.0, insecure)
 
     def on_calendar_cancel(self: Any, course_id: int) -> None:
         """日历取消报名。"""
@@ -190,7 +198,6 @@ class CalendarMixin:
             QMessageBox.warning(self, "提示", "Token 为空")
             return
 
-        # 先获取user_id
         self._set_status(f"正在取消报名活动 {course_id}...")
         insecure = self.tls_insecure_checkbox.isChecked()
         worker = Worker(self._do_cancel_course, token, course_id, insecure)
@@ -200,12 +207,13 @@ class CalendarMixin:
         self.pool.start(worker)
 
     def _do_cancel_course(self: Any, token: str, course_id: int, insecure: bool) -> tuple[bool, str]:
-        """执行取消报名（先获取user_id）。"""
-        ok, user_id, msg = get_user_id(token, 12.0, insecure)
-        if not ok:
-            return False, f"获取用户ID失败: {msg}"
-
-        return cancel_course(token, course_id, int(user_id), 12.0, insecure)
+        """只取消已明确报名的课程。"""
+        ok, msg, enrolled = get_course_enrollment(token, course_id, 12.0, insecure)
+        if not ok or enrolled is None:
+            return False, f"预检查失败，未取消: {msg}"
+        if not enrolled:
+            return False, "未报名"
+        return cancel_course(token, course_id, 12.0, insecure)
 
     def on_calendar_checkin(self: Any, course_id: int) -> None:
         """日历打卡（签到/签退）。"""
