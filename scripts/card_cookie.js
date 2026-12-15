@@ -16,7 +16,7 @@
 const $ = new Env("北理工校园卡-获取Cookie");
 
 const CONFIG = {
-    githubTokenKey: "bit_sc_github_token",
+    githubTokenKey: "@gist.token", // 复用 BoxJS 内置「Gist备份」应用的 Token
     gistIdKey: "bit_sc_gist_id",
     gistFileNameKey: "bit_card_gist_filename",
     defaultFileName: "bit_card_cookies.json",
@@ -301,7 +301,7 @@ async function getGist() {
     const gistId = $.getdata(CONFIG.gistIdKey);
     const filename = $.getdata(CONFIG.gistFileNameKey) || CONFIG.defaultFileName;
 
-    if (!githubToken || !gistId) return { ok: false, failed: true, message: "配置缺失：未设置 GitHub Token 或 Gist ID" };
+    if (!githubToken || !gistId) return { ok: false, failed: true, message: "配置缺失：请在 BoxJS 内置「Gist备份」应用配置 Token，并填写 Gist ID" };
 
     const request = {
         url: `https://api.github.com/gists/${gistId}`,
@@ -352,7 +352,7 @@ async function updateGist(jsessionid, openid, idserial, headersMap) {
     const filename = $.getdata(CONFIG.gistFileNameKey) || CONFIG.defaultFileName;
 
     if (!githubToken || !gistId) {
-        $.msg($.name, "配置缺失", "请在 BoxJS 中配置 GitHub Token 和 Gist ID");
+        $.msg($.name, "配置缺失", "请在 BoxJS 内置「Gist备份」应用配置 Token，并在通用设置中填写 Gist ID");
         return { ok: false, statusCode: 0, responseBody: "", message: "配置缺失" };
     }
 
@@ -410,7 +410,7 @@ function summarizeResponseBody(body, maxLen = 180) {
 }
 
 // --- Env Polyfill ---
-function Env(t, e) { class s { constructor(t) { this.env = t } } return new class { constructor(t) { this.name = t, this.logs = [], this.isSurge = !1, this.isQuanX = "undefined" != typeof $task, this.isLoon = !1 } getdata(t) { let e = this.getval(t); if (/^@/.test(t)) { const [, s, i] = /^@(.*?)\.(.*?)$/.exec(t), r = s ? this.getval(s) : ""; if (r) try { const t = JSON.parse(r); e = t ? this.getval(i, t) : null } catch (t) { e = "" } } return e } setdata(t, e) { let s = !1; if (/^@/.test(e)) { const [, i, r] = /^@(.*?)\.(.*?)$/.exec(e), o = this.getval(i), h = i ? "null" === o ? null : o || "{}" : "{}"; try { const e = JSON.parse(h); this.setval(r, t, e), s = !0, this.setval(i, JSON.stringify(e)) } catch (e) { const o = {}; this.setval(r, t, o), s = !0, this.setval(i, JSON.stringify(o)) } } else s = this.setval(t, e); return s } getval(t) { return this.isQuanX ? $prefs.valueForKey(t) : "" } setval(t, e) { return this.isQuanX ? $prefs.setValueForKey(t, e) : "" } msg(e = t, s = "", i = "", r) { if (this.isQuanX) { if (typeof $notify === 'function') { $notify(e, s, i, r) } else { console.log(`[notify] ${e} | ${s} | ${i}`) } } } get(t, e = (() => { })) { this.isQuanX && ("string" == typeof t && (t = { url: t }), t.method = "GET", $task.fetch(t).then(t => { e(null, t, t.body) }, t => e(t.error, null, null))) } done(t = {}) { this.isQuanX && (typeof $done === 'function') && $done(t) } }(t, e) }
+function Env(t, e) { class s { constructor(t) { this.env = t } } return new class { constructor(t) { this.name = t, this.logs = [], this.isSurge = !1, this.isQuanX = "undefined" != typeof $task, this.isLoon = !1 } getdata(t) { let e = this.getval(t); if (/^@/.test(t)) { const [, s, i] = /^@(.*?)\.(.*?)$/.exec(t), r = s ? this.getval(s) : ""; if (r) try { const t = JSON.parse(r); e = t ? i.split('.').reduce((acc, key) => acc && typeof acc === "object" ? acc[key] : void 0, t) ?? null : null } catch (t) { e = "" } } return e } setdata(t, e) { let s = !1; if (/^@/.test(e)) { const [, i, r] = /^@(.*?)\.(.*?)$/.exec(e), o = this.getval(i), h = i ? "null" === o ? null : o || "{}" : "{}"; try { const e = JSON.parse(h); this.setval(r, t, e), s = !0, this.setval(i, JSON.stringify(e)) } catch (e) { const o = {}; this.setval(r, t, o), s = !0, this.setval(i, JSON.stringify(o)) } } else s = this.setval(t, e); return s } getval(t) { return this.isQuanX ? $prefs.valueForKey(t) : "" } setval(t, e) { return this.isQuanX ? $prefs.setValueForKey(t, e) : "" } msg(e = t, s = "", i = "", r) { if (this.isQuanX) { if (typeof $notify === 'function') { $notify(e, s, i, r) } else { console.log(`[notify] ${e} | ${s} | ${i}`) } } } get(t, e = (() => { })) { this.isQuanX && ("string" == typeof t && (t = { url: t }), t.method = "GET", $task.fetch(t).then(t => { e(null, t, t.body) }, t => e(t.error, null, null))) } done(t = {}) { this.isQuanX && (typeof $done === 'function') && $done(t) } }(t, e) }
 
 // --- Headers helpers ---
 function collectApiHeaders($req, headers) {

@@ -18,7 +18,7 @@ const CONFIG = {
     minBalanceKey: "bit_card_min_balance",
     debugKey: "bit_card_debug",
     // Gist Keys（用于兜底读取远端凭证）
-    githubTokenKey: "bit_sc_github_token",
+    githubTokenKey: "@gist.token", // 复用 BoxJS 内置「Gist备份」应用的 Token
     gistIdKey: "bit_sc_gist_id",
     gistFileNameKey: "bit_card_gist_filename",
     defaultFileName: "bit_card_cookies.json",
@@ -174,7 +174,7 @@ function Env(t, e) {
                 const [, s, i] = /^@(.*?)\.(.*?)$/.exec(t), r = s ? this.getval(s) : "";
                 if (r) try {
                     const t = JSON.parse(r);
-                    e = t ? this.getval(i, t) : null
+                    e = t ? i.split('.').reduce((acc, key) => acc && typeof acc === 'object' ? acc[key] : undefined, t) ?? null : null
                 } catch (t) {
                     e = ""
                 }

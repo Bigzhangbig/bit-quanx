@@ -383,8 +383,10 @@
       "id": "bit_common",
       "name": "通用设置 - Gist & Cookies",
       "desc": "存放 Gist 与 Cookie 相关配置",
+      "descs_html": [
+        "GitHub Token 统一复用 BoxJS 内置「Gist备份」应用的 Personal access tokens（@gist.token），请前往该应用填写（需勾选 gist 权限）。"
+      ],
       "keys": [
-        "bit_sc_github_token",
         "bit_sc_gist_id",
         "bit_sc_gist_filename",
         "bit_card_gist_filename",
@@ -395,18 +397,11 @@
       ],
       "settings": [
         {
-          "id": "bit_sc_github_token",
-          "name": "GitHub Token",
-          "val": "",
-          "type": "text",
-          "desc": "用于自动同步 Cookie 到 Gist (repo 权限)"
-        },
-        {
           "id": "bit_sc_gist_id",
           "name": "Gist ID",
           "val": "",
           "type": "text",
-          "desc": "用于存储 Cookie 的 Gist ID"
+          "desc": "用于存储 Cookie 的 Gist ID（Token 请在 BoxJS 内置「Gist备份」应用中配置）"
         },
         {
           "id": "bit_sc_gist_filename",
