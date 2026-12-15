@@ -64,18 +64,7 @@ async function main() {
     const token = getFirstPref(KEY_TOKENS);
     let headers = normalizeHeaders(null, token);
 
-    // user_id 仅从 token 对应的用户信息接口获取，避免手动填写错误。
-    const userId = await getUserIdFromApi(headers);
-    console.log(`[unenroll] courseId=${courseId}, tokenUserId=${userId || '(none)'}`);
-    console.log(`[unenroll] headers.Authorization=${headers.Authorization ? 'Bearer *' : 'none'}`);
-    // 严格按照抓包，取消报名必须提供 user_id。
-    if (!userId) {
-      const err = "无法通过 token 获取 user_id，请确认 token 有效并可访问 /api/user/info";
-      const subTitle = courseTitle ? `课程: ${courseTitle} (ID: ${courseId})` : `课程ID: ${courseId}`;
-      notify("第二课堂取消报名", subTitle, err);
-      console.log(`[unenroll] 终止：${err}`);
-      return done(err);
-    }
+    if (!headers.Authorization) return done("未找到第二课堂登录凭据");
     // 强校验：取消报名必须提供课程 ID（纯数字），禁止模糊匹配或填写课程名称
     if (courseId && !/^\d+$/.test(String(courseId).trim())) {
       const keysHint = KEY_COURSE_IDS.join(" / ");
@@ -84,7 +73,19 @@ async function main() {
       console.log(`[unenroll] 终止：${err}`);
       return done(err);
     }
-    const result = await tryCancel(courseId, userId, headers);
+    if (!Number.isSafeInteger(Number(courseId)) || Number(courseId) < 1) {
+      return done("课程 ID 无效");
+    }
+    const status = await httpGet(`${HOST}/api/course/status?course_id=${Number(courseId)}`, headers);
+    const statusBody = tryParseJSON(status.body);
+    const enrollment = statusBody?.data;
+    if (status.err || !(status.status >= 200 && status.status < 300) ||
+        statusBody?.code !== 200 || String(enrollment?.course_id) !== String(Number(courseId)) ||
+        typeof enrollment?.is_apply !== "boolean") {
+      return done("无法确认个人报名状态，未取消报名");
+    }
+    if (!enrollment.is_apply) return done("该活动未报名");
+    const result = await tryCancel(courseId, headers);
     const subTitle = courseTitle ? `课程: ${courseTitle} (ID: ${courseId})` : `课程ID: ${courseId}`;
     if (result.ok) {
       // 取消报名成功后，自动将课程ID添加到黑名单
@@ -94,34 +95,9 @@ async function main() {
       console.log(`[unenroll] 成功: path=${result.path} status=${result.status}`);
       return done();
     } else {
-      // 若接口返回 "报名记录不存在"，尝试修复 user_id 或先报名再重试取消
       const parsed = tryParseJSON(result.body) || {};
-      const detail = parsed.message || parsed.msg || (typeof result.body === 'string' ? result.body.slice(0, 200) : "");
-      const hint = (result.status === 401 || result.code === 401) ? "(Token 失效，请重新获取)" : "";
-
-      if (String(detail).includes('报名记录不存在') || String(detail).includes('未找到报名')) {
-        console.log('[unenroll] 检测到报名记录不存在，尝试获取正确的 user_id 后重试取消');
-
-        // 1) 尝试从 /api/user/info 获取 user_id
-        try {
-          const newUserId = await getUserIdFromApi(headers);
-          if (newUserId && newUserId !== String(userId)) {
-            console.log(`[unenroll] 从 /api/user/info 获取到 user_id=${newUserId}，将重试取消报名`);
-            const retry = await tryCancel(courseId, newUserId, headers);
-            if (isSuccess(retry)) {
-              const blacklistMsg2 = addToBlacklist(courseId);
-              notify('第二课堂取消报名', subTitle, `已取消报名（${CANCEL_PATH}）${blacklistMsg2}`);
-              console.log(`[unenroll] 重试成功: status=${retry.status}`);
-              return done();
-            }
-            console.log(`[unenroll] 使用新 user_id 重试仍失败: ${String(retry.body).slice(0,200)}`);
-          }
-        } catch (e) {
-          console.log(`[unenroll] 获取 user_id 失败: ${e}`);
-        }
-
-      }
-
+      const detail = parsed.message || parsed.msg || "";
+      const hint = (result.status === 401) ? "(登录失效，请重新登录)" : "";
       const msg = `取消失败：HTTP ${result.status || "未知"} ${detail} ${hint} [${result.path || "未知接口"}]`;
       notify("第二课堂取消报名", subTitle, msg);
       console.log(`[unenroll] 失败: ${msg}`);
@@ -184,9 +160,8 @@ function normalizeHeaders(h, token) {
   return headers;
 }
 
-async function tryCancel(courseId, userId, headers) {
-  const payload = { course_id: toInt(courseId), user_id: toInt(userId) };
-  console.log(`[unenroll] POST ${CANCEL_PATH} payload=${JSON.stringify(payload)}`);
+async function tryCancel(courseId, headers) {
+  const payload = { course_id: Number(courseId) };
   const r = await httpPost(`${HOST}${CANCEL_PATH}`, headers, JSON.stringify(payload));
   if (isSuccess(r)) return { ok: true, path: CANCEL_PATH, ...r };
   return { ok: false, path: CANCEL_PATH, ...r };
@@ -196,9 +171,7 @@ function isSuccess(resp) {
   if (!resp) return false;
   if (resp.status >= 200 && resp.status < 300 && !resp.err) {
     const data = tryParseJSON(resp.body) || {};
-    // 常见成功判定：code==200/0 或 success==true 或 message含“成功”
-    if (data.code === 200 || data.code === 0 || data.success === true) return true;
-    if (typeof data.message === "string" && data.message.includes("成功")) return true;
+    return data.code === 200;
   }
   return false;
 }
@@ -214,7 +187,7 @@ function httpPost(url, headers, body) {
         return;
       }
       const status = resp && (resp.statusCode ?? resp.status);
-      debugLog(`[httpPostDebug] RESP ${url} status=${status} body=${String(data).slice(0,800)}`);
+      debugLog(`[httpPostDebug] RESP ${url} status=${status}`);
       resolve({ status, headers: resp?.headers, body: data });
     });
   });
@@ -231,38 +204,10 @@ function httpGet(url, headers) {
     $.get({ url, headers: headersForGet }, (err, resp, data) => {
       if (err) { debugLog(`[httpGetDebug] ERROR ${url} err=${err}`); resolve({ err }); return; }
       const status = resp && (resp.statusCode ?? resp.status);
-      debugLog(`[httpGetDebug] RESP ${url} status=${status} body=${String(data).slice(0,800)}`);
+      debugLog(`[httpGetDebug] RESP ${url} status=${status}`);
       resolve({ status, headers: resp?.headers, body: data });
     });
   });
-}
-
-async function getUserIdFromApi(headers) {
-  try {
-    const authOnlyHeaders = buildAuthOnlyHeaders(headers);
-    if (!authOnlyHeaders.Authorization && !authOnlyHeaders.authorization) {
-      debugLog('[unenroll-debug] /api/user/info 跳过：缺少 Authorization');
-      return '';
-    }
-    const r = await httpGet(`${HOST}/api/user/info`, authOnlyHeaders);
-    debugLog('[unenroll-debug] /api/user/info raw response:', typeof r === 'object' ? (r.body ? String(r.body).slice(0,800) : JSON.stringify(r)) : String(r));
-    if (r && r.status >= 200 && r.status < 300 && !r.err) {
-      const data = tryParseJSON(r.body) || {};
-      debugLog('[unenroll-debug] /api/user/info parsed:', data);
-      if (data && (data.data && data.data.id)) return String(data.data.id);
-      if (data && data.id) return String(data.id);
-    }
-  } catch (e) {
-    console.log(`[unenroll] getUserIdFromApi 异常: ${e}`);
-  }
-  return '';
-}
-
-function buildAuthOnlyHeaders(headers) {
-  const h = Object.assign({}, headers || {});
-  const auth = h.Authorization || h.authorization || '';
-  if (!auth) return {};
-  return { Authorization: auth };
 }
 
 function sanitizeHeaders(h) {

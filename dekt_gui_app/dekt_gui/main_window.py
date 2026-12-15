@@ -44,6 +44,7 @@ from .api_client import (
     get_checkin_info,
     get_course_detail,
     get_transcript_score,
+    get_transcript_detail_page,
     get_user_id,
     list_my_courses,
     list_my_course_ids,
@@ -200,6 +201,7 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
 
         # 个人详情widget
         self.profile_widget = ProfileWidget()
+        self.profile_widget.detail_requested.connect(self.on_profile_detail_request)
 
         self.status_label = QLabel("就绪")
         self.log_box = QPlainTextEdit()
@@ -405,6 +407,18 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
         self._set_status("正在加载个人成绩...")
         worker = Worker(get_transcript_score, token, 12.0, insecure)
         worker.signals.done.connect(self._on_profile_refresh_done)
+        self.pool.start(worker)
+
+    def on_profile_detail_request(self, kind: str, page: int) -> None:
+        token = self.token_input.text().strip()
+        if not token:
+            self.profile_widget.display_detail(kind, page, (False, "请先登录", {}))
+            return
+        worker = Worker(
+            get_transcript_detail_page, token, kind, page, self.profile_widget.detail_limit,
+            12.0, self.tls_insecure_checkbox.isChecked(),
+        )
+        worker.signals.done.connect(lambda result: self.profile_widget.display_detail(kind, page, result))
         self.pool.start(worker)
 
     def _on_profile_refresh_done(self, result: tuple[bool, str, dict[str, Any]]) -> None:

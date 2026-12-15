@@ -29,8 +29,6 @@ const CONFIG = {
     templateId: "2GNFjVv2S7xYnoWeIxGsJGP1Fu2zSs28R6mZI7Fc2kU",
     maxWaitTime: 20 * 60 * 1000, // 20 minutes
     checkInterval: 30 * 1000, // 30 seconds log interval
-    burstInterval: 50, // 并发请求间隔 ms
-    verboseBurstLog: true, // 是否打印每个并发请求的响应
     requestTimeoutMs: 15000,
     requestRetries: 1
 };
@@ -192,35 +190,9 @@ async function main() {
             log(`⏳ 距离报名开始还有 ${Math.round(diff / 60000)} 分钟，超过20分钟，跳过本次执行`);
             newList.push(item);
         } else {
-            let result;
-            // 策略：在报名开始前0.5秒 ~ 开始后0.5秒期间，并发发送请求
-            const burstEndTime = targetTime + 500;
-            const burstStartTime = targetTime - 500;
-            
-            if (Date.now() < burstEndTime) {
-                if (Date.now() < burstStartTime) {
-                    log(`🕒 距离报名开始还有 ${Math.round((targetTime - Date.now()) / 1000)} 秒，等待至 T-0.5s...`);
-                    await waitAndLog(burstStartTime);
-                }
-                // 再次校验，避免等待过程中错过窗口导致 0 次请求
-                if (Date.now() >= burstEndTime) {
-                    log("⏱ 并发窗口已过，切换为单次报名");
-                    result = await autoSignup(courseId, headers);
-                    try {
-                        log(`📨 单次请求返回: ${result.success ? '成功' : '失败'} | ${result.message || ''} (原因: 并发窗口已过)`);
-                    } catch (_) {}
-                } else {
-                    log("🚀 [Burst] 启动并发 (T-0.5s ~ T+0.5s)");
-                    result = await burstSignup(courseId, headers, burstEndTime);
-                }
-            } else {
-                log(`⚡ 报名时间已过，立即尝试报名`);
-                result = await autoSignup(courseId, headers);
-                try {
-                    log(`📨 单次请求返回: ${result.success ? '成功' : '失败'} | ${result.message || ''} (路径: 时间已过)`);
-                } catch (_) {}
-            }
-            
+            if (Date.now() < targetTime) await waitAndLog(targetTime);
+            const result = await autoSignup(courseId, headers);
+
             if (result.success) {
                 log(`✅ 报名成功: ${result.message}`);
                 hasChange = true;
@@ -244,6 +216,12 @@ async function main() {
                 $.msg($.name, `✅ ${statusMsg}`, `课程: ${title}\nID: ${courseId}${subMsg}`, { "open-url": openUrl });
                 hasNotified = true;
 
+            } else if (result.alreadyEnrolled) {
+                hasChange = true;
+                log("已报名，未提交请求");
+            } else if (result.skipped) {
+                newList.push(item);
+                log("无法确认报名状态，保留任务，未提交请求");
             } else {
                 log(`❌ 报名失败: ${result.message}`);
                 // 失败后直接移除课程，不再重试
@@ -262,52 +240,6 @@ async function main() {
     }
     
     return;
-}
-
-async function burstSignup(courseId, headers, endTime) {
-    const promises = [];
-    let count = 0;
-    let stopBurst = false; // 收到成功响应后停止继续发送
-
-    // 至少发送一次，防止因时间漂移导致 0 请求
-    do {
-        const thisIndex = count + 1;
-        const p = autoSignup(courseId, headers).then(r => {
-            try {
-                if (CONFIG.verboseBurstLog) {
-                    log(`📩 [Burst] 第 ${thisIndex} 个响应: ${r.success ? '成功' : '失败'} | ${r.message || ''}`);
-                }
-            } catch (_) {}
-            // 若成功，标记停止后续发送
-            if (r && r.success) {
-                stopBurst = true;
-            }
-            return Object.assign({}, r, { __idx: thisIndex });
-        });
-        promises.push(p);
-        count++;
-        // 简单的频率控制
-        await new Promise(r => setTimeout(r, CONFIG.burstInterval));
-    } while (Date.now() < endTime && !stopBurst);
-
-    log(`⚡ [Burst] 已发送 ${count} 个并发请求，等待结果...`);
-
-    // 等待所有请求完成
-    const results = await Promise.all(promises);
-
-    // 检查是否有成功的
-    const success = results.find(r => r && r.success);
-    if (success) {
-        try {
-            if (typeof success.__idx === 'number') {
-                log(`🎯 [Burst] 首个成功来自第 ${success.__idx} 个请求`);
-            }
-        } catch (_) {}
-        return success;
-    }
-
-    // 如果都失败，返回最后一个错误
-    return results[results.length - 1] || { success: false, message: "并发报名全部失败" };
 }
 
 async function waitAndLog(targetTime) {
@@ -349,7 +281,31 @@ async function getCourseInfo(courseId, headers) {
     return null;
 }
 
+// 接口只读；确认不到状态时不提交报名。
+async function getPersonalEnrollment(courseId, headers) {
+    const id = String(courseId);
+    if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return null;
+    try {
+        const result = await httpGet(
+            `https://qcbldekt.bit.edu.cn/api/course/status?course_id=${id}`, headers,
+        );
+        const data = result?.data;
+        if (result?.code !== 200 || String(data?.course_id) !== id ||
+            typeof data?.is_apply !== "boolean") return null;
+        return data.is_apply;
+    } catch (_) {
+        return null;
+    }
+}
+
 async function autoSignup(courseId, headers) {
+    const enrollment = await getPersonalEnrollment(courseId, headers);
+    if (enrollment !== false) {
+        return {
+            success: false, skipped: true, alreadyEnrolled: enrollment === true,
+            message: enrollment === true ? "已报名" : "无法确认个人报名状态",
+        };
+    }
     const body = {
         course_id: parseInt(courseId),
         template_id: CONFIG.templateId
@@ -363,10 +319,9 @@ async function autoSignup(courseId, headers) {
     };
 
     try {
-        const result = await httpPost(options);
-        const msg = (result && result.message) ? String(result.message) : '';
-        const isAlreadyApplied = /已报名此课程/.test(msg);
-        if (result.code === 200 || (msg && msg.includes("成功")) || isAlreadyApplied) {
+        const result = await httpPost(options, CONFIG.requestTimeoutMs, 0);
+        const msg = result?.message ? String(result.message) : '';
+        if (result?.code === 200) {
             return { success: true, message: msg || "报名成功" };
         } else {
             return { success: false, message: msg || "未知错误" };
@@ -402,6 +357,11 @@ function httpRequestWithRetry(method, options, timeout, retries) {
                     return;
                 }
 
+                const status = Number(resp && (resp.statusCode ?? resp.status));
+                if (status && (status < 200 || status >= 300)) {
+                    reject(new Error(`HTTP ${status}`));
+                    return;
+                }
                 try { resolve(JSON.parse(data)); }
                 catch (e) { resolve(data); }
             });

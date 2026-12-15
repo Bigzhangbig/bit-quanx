@@ -8,6 +8,7 @@ import io
 import json
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -61,7 +62,7 @@ def _api_request(
 
     url = f"{DEKT_HOST}{path}"
     if query_params:
-        qs = "&".join(f"{k}={v}" for k, v in query_params.items() if v is not None)
+        qs = urlencode({k: v for k, v in query_params.items() if v is not None})
         if qs:
             url += ("&" if "?" in url else "?") + qs
 
@@ -86,6 +87,8 @@ def _api_request(
     except ValueError:
         return False, "Invalid JSON response", {}
 
+    if not isinstance(body, dict):
+        return False, "Unexpected API response structure", {}
     return True, "OK", body
 
 
@@ -243,6 +246,32 @@ def get_course_detail(
     return True, "OK", data
 
 
+def get_course_enrollment(
+    token: str,
+    course_id: int,
+    timeout: float = 12.0,
+    insecure_tls: bool = False,
+) -> tuple[bool, str, bool | None]:
+    """Read personal enrollment; a missing or invalid response is unknown."""
+    course_id = int(course_id)
+    ok, msg, body = _api_request(
+        "GET", f"/api/course/status?course_id={course_id}", token=token,
+        timeout=timeout, insecure_tls=insecure_tls,
+    )
+    if not ok:
+        return False, msg, None
+    if not isinstance(body, dict) or type(body.get("code")) is not int or body["code"] != 200:
+        return False, "无法确认个人报名状态", None
+    data = body.get("data")
+    if (
+        not isinstance(data, dict)
+        or str(data.get("course_id")) != str(course_id)
+        or not isinstance(data.get("is_apply"), bool)
+    ):
+        return False, "报名状态响应不完整或不属于该活动", None
+    return True, "OK", data["is_apply"]
+
+
 def apply_course(
     token: str,
     course_id: int,
@@ -265,7 +294,7 @@ def apply_course(
         return False, msg
 
     resp_msg = str(body.get("message") or body.get("msg") or "")
-    if body.get("code") == 200 or "成功" in resp_msg or "已报名" in resp_msg:
+    if body.get("code") == 200:
         return True, resp_msg or "报名成功"
     return False, resp_msg or "报名失败"
 
@@ -365,7 +394,6 @@ def list_my_course_ids(
 def cancel_course(
     token: str,
     course_id: int,
-    user_id: int,
     timeout: float = 12.0,
     insecure_tls: bool = False,
 ) -> tuple[bool, str]:
@@ -375,16 +403,15 @@ def cancel_course(
         token=token,
         timeout=timeout,
         insecure_tls=insecure_tls,
-        json_body={
-            "course_id": int(course_id),
-            "user_id": int(user_id),
-        },
+        json_body={"course_id": int(course_id)},
     )
     if not ok:
         return False, msg
+    if not isinstance(body, dict):
+        return False, "取消报名响应格式无效"
 
     resp_msg = str(body.get("message") or body.get("msg") or "")
-    if body.get("code") in (200, 0) or body.get("success") is True or "成功" in resp_msg:
+    if body.get("code") == 200:
         return True, resp_msg or "取消报名成功"
     return False, resp_msg or "取消报名失败"
 
@@ -394,13 +421,16 @@ def list_my_courses(
     limit: int = 200,
     timeout: float = 15.0,
     insecure_tls: bool = False,
+    *,
+    check_status: int | None = None,
 ) -> tuple[bool, str, list[dict[str, Any]]]:
     ok, msg, body = _api_request(
         "GET",
-        f"/api/course/list/my?page=1&limit={int(limit)}",
+        "/api/course/list/my",
         token=token,
         timeout=timeout,
         insecure_tls=insecure_tls,
+        query_params={"page": 1, "limit": int(limit), "check_status": check_status},
     )
     if not ok:
         return False, msg, []
@@ -583,3 +613,45 @@ def get_transcript_score(
         return False, "Unexpected API response structure", {}
 
     return True, "OK", data
+
+_TRANSCRIPT_DETAIL_PATHS = {
+    "base": "/api/transcript/baseScore/list",
+    "leader": "/api/transcript/leaderScore/list",
+    "moral": "/api/transcript/MoralEdu/list",
+    "records": "/api/transcript/course/evaluate/records",
+}
+
+
+def get_transcript_detail_page(
+    token: str,
+    kind: str,
+    page: int = 1,
+    limit: int = 20,
+    timeout: float = 12.0,
+    insecure_tls: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    path = _TRANSCRIPT_DETAIL_PATHS.get(kind)
+    if path is None or type(page) is not int or type(limit) is not int or page < 1 or not 1 <= limit <= 100:
+        return False, "无效的明细类型或分页参数", {}
+    query = {"page": page, "limit": limit}
+    if kind == "records":
+        query["type"] = 1
+    ok, msg, body = _api_request(
+        "GET", path, token=token, timeout=timeout, insecure_tls=insecure_tls,
+        query_params=query,
+    )
+    if not ok:
+        return False, msg, {}
+    if not isinstance(body, dict) or body.get("code") != 200:
+        return False, "明细接口未返回成功状态", {}
+    data = body.get("data")
+    if not isinstance(data, dict):
+        return False, "明细响应格式无效", {}
+    items, reply_page, total = data.get("items"), data.get("page"), data.get("total")
+    if (
+        not isinstance(items, list) or not all(isinstance(row, dict) for row in items)
+        or type(reply_page) is not int or reply_page != page
+        or type(total) is not int or total < 0
+    ):
+        return False, "明细分页响应格式无效", {}
+    return True, "OK", {"items": items, "page": reply_page, "total": total}

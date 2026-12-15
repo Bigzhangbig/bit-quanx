@@ -308,16 +308,15 @@ function normalizeAuthToken(token) {
                         }
 
                         const isNew = course.id > (cache[cat.id] || 0);
-                        // Debug模式下：进行中、未报名、有名额
-                        // 注意：如果 is_sign 不存在，默认为未报名，依靠后端去重
-                        const isNotSigned = course.is_sign === undefined ? true : !course.is_sign;
+                        // 列表可能没有个人状态。仅用旧字段排除已报名，其余在写入前单独查询。
+                        const rowClaimsEnrollment = [true, 1, "1", "true"].includes(course.is_sign);
                         // 当前栏目是否允许自动报名/捡漏（黑名单模式：黑名单为空表示全部允许，否则黑名单中的栏目不允许）
                         const isCategoryBlacklisted = (
                             (blacklistAutoCategoryIds.length > 0 && blacklistAutoCategoryIds.includes(cat.id)) ||
                             (blacklistAutoCategoryNames.length > 0 && blacklistAutoCategoryNames.includes(cat.name))
                         );
                         const isCategoryAllowedForAuto = !isCategoryBlacklisted;
-                        const isPickupTarget = isPickupMode && status === 2 && isNotSigned && surplus > 0 && isCategoryAllowedForAuto;
+                        const isPickupTarget = isPickupMode && status === 2 && !rowClaimsEnrollment && surplus > 0 && isCategoryAllowedForAuto;
 
                         // 如果课程ID大于缓存的ID，则是新课程；或者是捡漏模式下的捡漏目标；或者是未开始的课程(确保加入列表)
                         if (isNew || isPickupTarget || (status === 1)) {
@@ -374,10 +373,8 @@ function normalizeAuthToken(token) {
                                 } else if (status === 2) {
                                     // 进行中的课程，尝试自动报名
                                     let signupResultMsg = "";
-                                    // 假设字段 is_sign, 1为已报名
-                                    // 修改：如果是捡漏模式，或者发现了新课程(且未报名)，都直接尝试报名
-                                    // 仅当当前栏目不在黑名单中才尝试自动报名；否则仅通知
-                                    if (!course.is_sign && isCategoryAllowedForAuto && (isPickupMode || isNew)) {
+                                    // 已有报名策略不变，实际写入还须通过个人状态预检。
+                                    if (!rowClaimsEnrollment && isCategoryAllowedForAuto && (isPickupMode || isNew)) {
                                         console.log(`[Monitor][${cat.name}][ID:${course.id}] 尝试自动报名(新课程或捡漏): ${title}`);
                                         const signupRes = await autoSignup(course.id, token, headers);
                                         
@@ -395,7 +392,7 @@ function normalizeAuthToken(token) {
                                                 if (isDebug) console.log(`[Monitor] addToBlacklist: ${blMsg}`);
                                             } catch (e) { console.log(`[Monitor] 添加黑名单失败: ${e}`); }
                                         } else {
-                                            signupResultMsg = `\n❌ 自动报名失败: ${signupRes.message}`;
+                                            signupResultMsg = `\n${signupRes.skipped ? "⚠️ 未发起报名" : "❌ 自动报名失败"}: ${signupRes.message}`;
                                         }
 
                                         // Debug模式 或 报名成功且非新课程 时发送单独通知
@@ -409,7 +406,7 @@ function normalizeAuthToken(token) {
                                             }
                                             $.msg(`${statusIcon} 自动报名${signupRes.success ? "成功" : "失败"}`, "", body);
                                         }
-                                    } else if (course.is_sign) {
+                                    } else if (rowClaimsEnrollment) {
                                         signupResultMsg = `\n⚠️ 已报名，跳过`;
                                     } else if (!isCategoryAllowedForAuto) {
                                         signupResultMsg = `\n⚠️ 在自动报名栏目黑名单中，跳过自动报名`;
@@ -502,8 +499,32 @@ function normalizeAuthToken(token) {
     finishOnce();
 }
 
+// 接口只读；确认不到状态时不提交报名。
+async function getPersonalEnrollment(courseId, headers) {
+    const id = String(courseId);
+    if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return null;
+    try {
+        const result = await httpGet(
+            `https://qcbldekt.bit.edu.cn/api/course/status?course_id=${id}`, headers,
+        );
+        const data = result?.data;
+        if (result?.code !== 200 || String(data?.course_id) !== id ||
+            typeof data?.is_apply !== "boolean") return null;
+        return data.is_apply;
+    } catch (_) {
+        return null;
+    }
+}
+
 // 自动报名函数
 async function autoSignup(courseId, token, headers) {
+    const enrollment = await getPersonalEnrollment(courseId, headers);
+    if (enrollment !== false) {
+        return {
+            success: false, skipped: true, alreadyEnrolled: enrollment === true,
+            message: enrollment === true ? "已报名" : "无法确认个人报名状态",
+        };
+    }
     // 复制 headers 并移除 Content-Length
     const reqHeaders = JSON.parse(JSON.stringify(headers));
     delete reqHeaders['Content-Length'];
@@ -521,13 +542,11 @@ async function autoSignup(courseId, token, headers) {
     };
 
     try {
-        const result = await httpPost(options);
-        console.log(`[AutoSignup][ID:${courseId}] 报名结果: ${JSON.stringify(result)}`);
-        
-        if (result.code === 200 || (result.message && result.message.includes("成功"))) {
+        const result = await httpPost(options, CONFIG.requestTimeoutMs, 0);
+        if (result?.code === 200) {
             return { success: true, message: result.message || "报名成功" };
         } else {
-            return { success: false, message: result.message || "未知错误" };
+            return { success: false, message: result?.message || "未知错误" };
         }
     } catch (e) {
         console.log(`[AutoSignup][ID:${courseId}] 异常: ${e}`);
@@ -590,9 +609,11 @@ async function checkSignupList(token, headers, userId) {
                 } catch (e) { console.log(`[CheckList] 记录最后报名失败: ${e}`); }
                 hasChange = true; // 报名成功，移除
                 continue; // 不加入 newList
+            } else if (res.alreadyEnrolled) {
+                // 服务器确认已经报名，无需为旧队列再次提交。
+                hasChange = true;
             } else {
-                console.log(`[CheckList][ID:${item.id}] 报名失败: ${res.message}`);
-                // 失败保留，继续重试
+                console.log(`[CheckList][ID:${item.id}] 未完成: ${res.message}`);
                 newList.push(item);
             }
         } else {
@@ -631,6 +652,11 @@ function httpRequestWithRetry(method, options, timeout, retries) {
                     return;
                 }
 
+                const status = Number(resp && (resp.statusCode ?? resp.status));
+                if (status && (status < 200 || status >= 300)) {
+                    reject(new Error(`HTTP ${status}`));
+                    return;
+                }
                 try {
                     const res = JSON.parse(data);
                     resolve(res);

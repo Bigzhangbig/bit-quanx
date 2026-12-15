@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from typing import Any
-from PySide6.QtCore import Qt, QPointF
+from PySide6.QtCore import Qt, QPointF, Signal
 from PySide6.QtGui import QPainter, QPolygonF, QColor, QPen, QBrush, QFont
 from PySide6.QtWidgets import (
     QWidget,
@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QScrollArea,
     QHeaderView,
+    QComboBox,
+    QPushButton,
 )
 
 class RadarChartWidget(QWidget):
@@ -106,6 +108,9 @@ class RadarChartWidget(QWidget):
                 painter.drawEllipse(pt, 3, 3)
 
 class ProfileWidget(QWidget):
+    detail_requested = Signal(str, int)
+    detail_limit = 20
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._init_ui()
@@ -160,10 +165,90 @@ class ProfileWidget(QWidget):
         score_vbox.addWidget(self.score_table)
         
         container_layout.addWidget(self.score_group)
+
+        detail_group = QGroupBox("逐条明细")
+        detail_layout = QVBoxLayout(detail_group)
+        controls = QHBoxLayout()
+        self.detail_kind = QComboBox()
+        for key, label in (("base", "基础分"), ("leader", "领军分"), ("moral", "德育分"), ("records", "活动记录")):
+            self.detail_kind.addItem(label, key)
+        self.detail_load = QPushButton("加载")
+        self.detail_previous = QPushButton("上一页")
+        self.detail_next = QPushButton("下一页")
+        self.detail_status = QLabel("选择类别后加载")
+        for widget in (self.detail_kind, self.detail_load, self.detail_previous, self.detail_next, self.detail_status):
+            controls.addWidget(widget)
+        detail_layout.addLayout(controls)
+        self.detail_table = QTableWidget(0, 3)
+        self.detail_table.setHorizontalHeaderLabels(["项目", "分值", "日期"])
+        self.detail_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.detail_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        detail_layout.addWidget(self.detail_table)
+        self._detail_page = 1
+        self._detail_pending = None
+        self.detail_kind.currentIndexChanged.connect(self._reset_detail)
+        self.detail_load.clicked.connect(lambda: self._request_detail(1))
+        self.detail_previous.clicked.connect(lambda: self._request_detail(self._detail_page - 1))
+        self.detail_next.clicked.connect(lambda: self._request_detail(self._detail_page + 1))
+        self._reset_detail()
+        container_layout.addWidget(detail_group)
         container_layout.addStretch(1)
         
         scroll.setWidget(container)
         layout.addWidget(scroll)
+
+    def _reset_detail(self, _index: int = 0) -> None:
+        self._detail_pending = None
+        self._detail_page = 1
+        self.detail_table.setRowCount(0)
+        self.detail_status.setText("选择类别后加载")
+        self.detail_load.setEnabled(True)
+        self.detail_previous.setEnabled(False)
+        self.detail_next.setEnabled(False)
+
+    def _request_detail(self, page: int) -> None:
+        if page < 1 or self._detail_pending is not None:
+            return
+        kind = self.detail_kind.currentData()
+        self._detail_pending = (kind, page)
+        self.detail_kind.setEnabled(False)
+        self.detail_load.setEnabled(False)
+        self.detail_previous.setEnabled(False)
+        self.detail_next.setEnabled(False)
+        self.detail_status.setText("正在加载…")
+        self.detail_requested.emit(kind, page)
+
+    def display_detail(self, kind: str, page: int, result: tuple[bool, str, dict[str, Any]]) -> None:
+        if self._detail_pending != (kind, page):
+            return
+        self._detail_pending = None
+        self.detail_kind.setEnabled(True)
+        self.detail_load.setEnabled(True)
+        ok, msg, data = result
+        if not ok:
+            self.detail_status.setText(msg)
+            return
+        self._detail_page = page
+        rows = data["items"]
+        self.detail_table.setRowCount(len(rows))
+        for row, item in enumerate(rows):
+            title = item.get("course_name") or item.get("course_title") or item.get("awards")
+            if not title:
+                for key in ("course", "type", "leader_item"):
+                    meta = item.get(key)
+                    if isinstance(meta, dict):
+                        title = meta.get("title") or meta.get("name")
+                        if title:
+                            break
+            score = item.get("score")
+            date = item.get("activity_time") or item.get("join_time") or item.get("awards_time")
+            for column, value in enumerate((title, score, date)):
+                text = str(value) if value is not None and str(value) else "—"
+                self.detail_table.setItem(row, column, QTableWidgetItem(text))
+        total = data["total"]
+        self.detail_status.setText(f"第 {page} 页，共 {total} 条")
+        self.detail_previous.setEnabled(page > 1)
+        self.detail_next.setEnabled(page * self.detail_limit < total)
 
     def update_data(self, data: dict[str, Any]):
         model = data.get("model", {})

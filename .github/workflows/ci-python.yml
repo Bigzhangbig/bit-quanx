@@ -6,6 +6,8 @@ on:
     paths:
       - "dekt_backend/**"
       - "dekt_gui_app/**"
+      - "scripts/dekt_*.js"
+      - "scripts/tests/**"
       - ".github/workflows/ci-python.yml"
 
 jobs:
@@ -33,3 +35,9 @@ jobs:
       - name: Run backend tests
         run: |
           PYTHONPATH=. pytest -q dekt_backend/tests
+
+
+      - name: Run offline DEKT contract tests
+        run: |
+          PYTHONPATH=. python -m unittest discover -s dekt_gui_app/tests -p test_api_contract.py
+          node --test scripts/tests/dekt_contract.test.cjs
