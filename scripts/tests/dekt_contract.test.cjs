@@ -116,3 +116,236 @@ test('monitor filters match real arrays, JSON-encoded arrays, and nullish limits
   assert.equal(matches({college: '["特立书院"]', grade: '["2026"]', student_type: '["本科生"]'}, '特立书院', '2026级', '本科生'), true);
   assert.equal(matches({college: null, grade: undefined, student_type: ''}, '特立书院', '2026级', '本科生'), true);
 });
+
+function loadBlacklistMatcher(httpGet) {
+  return helpers(
+    monitor,
+    'function stripHtmlToText',
+    'function parseDurationMinutes',
+    {httpGet, console: {log() {}}},
+    '({ stripHtmlToText, matchCourseBlacklist, isCourseApproved })',
+  );
+}
+
+test('title, body, and place blacklists match only their own scopes', async () => {
+  const urls = [];
+  const {matchCourseBlacklist} = loadBlacklistMatcher(async (url) => {
+    urls.push(url);
+    const id = url.split('/').pop();
+    const bodies = {
+      101: '<p>本次<span>研讨</span>会&nbsp;欢迎参加</p>',
+      2982: '<p>本次团体采用巴林特小组方式，要求在做心理委员或助人实践等方面有过实践经验。</p>',
+      1553: '<p>以西部计划志愿者扎根边疆为原型，演出结束后发放志愿时长。</p>',
+      1664: '<p>欢迎中关村校区同学报名，活动地点：良乡校区文萃楼</p>',
+    };
+    return {code: 200, data: {
+      id: Number(id),
+      body: bodies[id] || '',
+      time_place: id === '1664' ? '良乡校区文萃楼' : (id === '2996' ? '中关村校区研教楼101报告厅' : ''),
+    }};
+  });
+  const headers = {Authorization: 'Bearer fixture'};
+
+  const seminar = await matchCourseBlacklist({id: 101, title: '普通文化活动'}, [], ['研讨会'], [], headers, new Map());
+  assert.deepEqual({...seminar}, {keyword: '研讨会', field: 'body', scope: 'body'});
+
+  const balint = await matchCourseBlacklist({id: 2982, title: '团体辅导 | 助人者的自我关怀小组'}, [], ['巴林特'], [], headers, new Map());
+  assert.equal(balint.keyword, '巴林特');
+  assert.equal(balint.scope, 'body');
+
+  // 标题黑名单配“志愿”时，正文里的“志愿者/志愿时长”不应误伤
+  const play = await matchCourseBlacklist({id: 1553, title: '青春戍边舞台剧观演'}, ['志愿'], [], [], headers, new Map());
+  assert.equal(play, null);
+
+  // 地点黑名单只查地点字段，不查正文里提到的“中关村”
+  const liangxiang = await matchCourseBlacklist({id: 1664, title: '绿色发展宣讲'}, [], [], ['中关村'], headers, new Map());
+  assert.equal(liangxiang, null);
+  const zgc = await matchCourseBlacklist({id: 2996, title: '百家大讲堂'}, [], [], ['中关村'], headers, new Map());
+  assert.deepEqual({...zgc}, {keyword: '中关村', field: 'time_place', scope: 'place'});
+  assert.equal(urls.length, 4);
+});
+
+test('embedded fields avoid extra requests and title words do not hit place/body', async () => {
+  let calls = 0;
+  const {matchCourseBlacklist} = loadBlacklistMatcher(async () => {
+    calls++;
+    return {code: 200, data: {}};
+  });
+  const headers = {Authorization: 'Bearer fixture'};
+  // 标题黑名单中的“报告”不应匹配地点里的“报告厅”
+  const hall = await matchCourseBlacklist({id: 102, title: '学术前沿分享', time_place: '良乡校区报告厅'}, ['报告'], [], [], headers, new Map());
+  assert.equal(hall, null);
+  // 标题命中
+  const reward = await matchCourseBlacklist({id: 2891, title: '单词打卡活动奖励'}, ['活动奖励'], [], [], headers, new Map());
+  assert.deepEqual({...reward}, {keyword: '活动奖励', field: 'title', scope: 'title'});
+  // 本地正文与地点命中
+  const embedded = await matchCourseBlacklist({id: 103, title: '体验活动', body: '<p>学术&nbsp;讲座</p>'}, [], ['讲座'], [], headers, new Map());
+  assert.deepEqual({...embedded}, {keyword: '讲座', field: 'body', scope: 'body'});
+  const place = await matchCourseBlacklist({id: 104, title: '例会', time_place: '中关村校区'}, [], [], ['中关村'], headers, new Map());
+  assert.deepEqual({...place}, {keyword: '中关村', field: 'time_place', scope: 'place'});
+  assert.equal(calls, 0);
+});
+
+test('blacklist skips detail request when no keywords or no match, tolerates failure, and checks approval', async () => {
+  const urls = [];
+  const {matchCourseBlacklist, stripHtmlToText, isCourseApproved} = loadBlacklistMatcher(async (url) => {
+    urls.push(url);
+    if (url.endsWith('/105')) throw new Error('offline');
+    return {code: 200, data: {id: 106, body: '<p><img src="https://example.invalid/a.jpg"></p>'}};
+  });
+  const headers = {Authorization: 'Bearer fixture'};
+  assert.equal(await matchCourseBlacklist({id: 100, title: '任意'}, [], [], [], headers, new Map()), null);
+  assert.equal(urls.length, 0);
+
+  assert.equal(await matchCourseBlacklist({id: 105, title: '普通活动'}, [], ['研讨会'], [], headers, new Map()), null);
+  assert.equal(await matchCourseBlacklist({id: 106, title: '海报活动'}, [], [], ['中关村'], headers, new Map()), null);
+  assert.equal(stripHtmlToText('<style>p{color:red}</style><p>第一段</p><p>第二&amp;第三</p>'), '第一段\n第二&第三');
+  assert.deepEqual(urls, [
+    'https://qcbldekt.bit.edu.cn/api/course/info/105',
+    'https://qcbldekt.bit.edu.cn/api/course/info/106',
+  ]);
+
+  assert.equal(isCourseApproved({approval_status: 1, status: 2}), true);
+  assert.equal(isCourseApproved({approval_status: 0, status: 0}), false);
+  assert.equal(isCourseApproved({approval_status: '0'}), false);
+  assert.equal(isCourseApproved({approval_status: 2}), false);
+  assert.equal(isCourseApproved({status: 0}), false);
+  assert.equal(isCourseApproved({}), true);
+});
+
+test('monitor checkCourses skips unapproved, title-blacklisted, and body-blacklisted courses', async () => {
+  const store = {
+    bit_sc_token: 'fixture',
+    bit_sc_cache: '{"1": 200}',
+    bit_sc_blacklist_keywords: '活动奖励',
+    bit_sc_blacklist_body_keywords: '研讨会',
+    bit_sc_blacklist_place_keywords: '沙河',
+    bit_sc_signup_list: '[]',
+  };
+  const notices = [];
+  const infoUrls = [];
+  const signedUp = [];
+  const CONFIG = {
+    tokenKey: 'bit_sc_token', cacheKey: 'bit_sc_cache', debugKey: 'bit_sc_debug',
+    pickupKey: 'bit_sc_pickup_mode', notifyNoUpdateKey: 'bit_sc_notify_no_update',
+    delayKey: 'bit_sc_random_delay', signupListKey: 'bit_sc_signup_list',
+    filterCollegeKey: 'bit_sc_filter_college', filterGradeKey: 'bit_sc_filter_grade',
+    filterTypeKey: 'bit_sc_filter_type', filterAutoBlacklistCategoriesKey: 'bit_sc_auto_blacklist_categories',
+    blacklistKey: 'bit_sc_blacklist', blacklistKeywordsKey: 'bit_sc_blacklist_keywords',
+    blacklistBodyKeywordsKey: 'bit_sc_blacklist_body_keywords',
+    blacklistPlaceKeywordsKey: 'bit_sc_blacklist_place_keywords',
+    categories: [{id: 1, name: '理想信念'}], statusMap: {1: '未开始', 2: '进行中'},
+    requestTimeoutMs: 50,
+  };
+  const ongoing = [
+    {id: 201, title: '单词打卡活动奖励', college: '[]', grade: '[]', student_type: '[]'},
+    {id: 202, title: '普通标题甲', college: '[]', grade: '[]', student_type: '[]'},
+    {id: 203, title: '正常活动', college: '[]', grade: '[]', student_type: '[]'},
+    {id: 205, title: '未审核班级活动', approval_status: 0, status: 0, college: '[]', grade: '[]', student_type: '[]'},
+  ];
+  const upcoming = [
+    {id: 204, title: '普通标题乙', sign_start_time: '2026-12-20 10:00:00', college: '[]', grade: '[]', student_type: '[]'},
+    {id: 206, title: '沙河校区活动', time_place: '沙河校区教学楼', sign_start_time: '2026-12-21 10:00:00', college: '[]', grade: '[]', student_type: '[]'},
+  ];
+  const scope = {
+    CONFIG,
+    console: {log() {}, error() {}},
+    setTimeout: (fn) => { fn(); return 0; },
+    $: {
+      getdata: (key) => store[key],
+      setdata: (val, key) => { store[key] = val; },
+      msg: (...args) => notices.push(args.join(' ')),
+      done() {},
+    },
+    getWechatJumpLink: async () => 'weixin://',
+    getUserIdFromApi: async () => '123',
+    checkSignupList: async () => {},
+    autoSignup: async (id) => { signedUp.push(id); return {success: true, message: '报名成功'}; },
+    getDurationIfTime: () => null,
+    addToBlacklist: () => '',
+    finishOnce() {},
+    async httpGet(url) {
+      if (url.includes('/api/course/list?')) {
+        const status = Number(new URL(url).searchParams.get('sign_status'));
+        return {code: 200, data: {items: status === 1 ? upcoming : ongoing}};
+      }
+      infoUrls.push(url);
+      const id = url.split('/').pop();
+      const bodies = {202: '<p>欢迎参加研讨会</p>', 203: '<p>正常内容</p>', 204: '<p>内部研讨会记录</p>'};
+      return {code: 200, data: {id: Number(id), body: bodies[id] || ''}};
+    },
+  };
+  // 将真实的筛选、黑名单匹配函数与 checkCourses 放进同一沙箱执行
+  const fnStart = monitor.indexOf('function normalizeFilterList');
+  const fnEnd = monitor.indexOf('function parseDurationMinutes', fnStart);
+  const mainStart = monitor.indexOf('async function checkCourses');
+  const mainEnd = monitor.indexOf('// 接口只读；确认不到状态时不提交报名。', mainStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart && mainStart >= 0 && mainEnd > mainStart);
+  vm.runInNewContext(
+    monitor.slice(fnStart, fnEnd) + '\n' + monitor.slice(mainStart, mainEnd) + '\nthis.checkCourses = checkCourses;',
+    scope,
+  );
+  await scope.checkCourses();
+
+  assert.deepEqual(signedUp, [203]);
+  assert.deepEqual(JSON.parse(store.bit_sc_signup_list), []);
+  assert.deepEqual(JSON.parse(store.bit_sc_cache), {'1': 206});
+  assert.deepEqual(infoUrls, [
+    'https://qcbldekt.bit.edu.cn/api/course/info/204',
+    'https://qcbldekt.bit.edu.cn/api/course/info/202',
+    'https://qcbldekt.bit.edu.cn/api/course/info/203',
+  ]);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /正常活动/);
+  assert.doesNotMatch(notices[0], /研讨会|活动奖励|未审核/);
+});
+
+test('scheduled signup re-checks ID, title, and body blacklists before submitting queued tasks', async () => {
+  const scheduled = fs.readFileSync(path.join(__dirname, '../dekt_signup.js'), 'utf8');
+  const writes = [];
+  const removedNotices = [];
+  const store = {
+    bit_sc_blacklist: '206',
+    bit_sc_blacklist_keywords: '加分统计',
+    bit_sc_blacklist_body_keywords: '巴林特',
+    bit_sc_blacklist_place_keywords: '中关村',
+  };
+  const CONFIG = {
+    blacklistKey: 'bit_sc_blacklist',
+    blacklistKeywordsKey: 'bit_sc_blacklist_keywords',
+    blacklistBodyKeywordsKey: 'bit_sc_blacklist_body_keywords',
+    blacklistPlaceKeywordsKey: 'bit_sc_blacklist_place_keywords',
+  };
+  const scope = {
+    CONFIG,
+    console: {log() {}},
+    log() {},
+    $: {getdata: (k) => store[k], msg: (...a) => removedNotices.push(a.join(' '))},
+    async httpGet(url) {
+      assert.ok(url.endsWith('/api/course/info/208') || url.endsWith('/api/course/info/210'));
+      if (url.endsWith('/210')) {
+        return {code: 200, data: {id: 210, title: '百家大讲堂', body: '<p>前沿讲座</p>', activity_address: '中关村校区研教楼101'}};
+      }
+      return {code: 200, data: {id: 208, title: '团体辅导', body: '<p>采用巴林特小组方式</p>'}};
+    },
+    async httpPost(options) {
+      writes.push(JSON.parse(options.body));
+      return {code: 200};
+    },
+  };
+  const a = scheduled.indexOf('function stripHtmlToText');
+  const b = scheduled.indexOf('// 接口只读；确认不到状态时不提交报名。', a);
+  const c = scheduled.indexOf('async function autoSignup');
+  const d = scheduled.indexOf('function httpGet', c);
+  assert.ok(a >= 0 && b > a && c >= 0 && d > c);
+  vm.runInNewContext(
+    scheduled.slice(a, b) + '\n' + scheduled.slice(c, d) + '\nthis.shouldSkip = shouldSkipBlacklistedSignup;',
+    scope,
+  );
+  assert.equal(await scope.shouldSkip(206, '任意标题', {}), 'ID黑名单');
+  assert.equal(await scope.shouldSkip(207, '工数期中模考_监考&改卷人员活动加分统计', {}), '标题黑名单[加分统计]');
+  assert.equal(await scope.shouldSkip(208, '团体辅导 | 助人者的自我关怀小组', {}), '正文黑名单[巴林特]');
+  assert.equal(await scope.shouldSkip(210, '百家大讲堂', {}), '地点黑名单[中关村]');
+  assert.equal(await scope.shouldSkip(209, '正常讲座', {}), null);
+  assert.deepEqual(writes, []);
+});

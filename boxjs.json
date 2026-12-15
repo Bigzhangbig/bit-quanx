@@ -22,6 +22,8 @@
         "bit_sc_unenroll_course_id",
         "bit_sc_blacklist",
         "bit_sc_blacklist_keywords",
+        "bit_sc_blacklist_body_keywords",
+        "bit_sc_blacklist_place_keywords",
         "bit_sc_debug",
         "bit_sc_notify_no_update",
         "bit_sc_pickup_mode",
@@ -59,10 +61,24 @@
         },
         {
           "id": "bit_sc_blacklist_keywords",
-          "name": "黑名单关键词",
+          "name": "标题黑名单关键词",
           "val": "",
           "type": "text",
-          "desc": "输入黑名单关键词，用逗号分隔（如：研讨会,讲座）。课程标题包含任一关键词则不自动报名、不加入待报名列表"
+          "desc": "仅匹配课程标题，用逗号分隔（如：补录,加分统计,活动奖励,志愿,大赛）。标题包含任一关键词则不自动报名、不加入待报名列表；到点报名前也会复查"
+        },
+        {
+          "id": "bit_sc_blacklist_body_keywords",
+          "name": "正文黑名单关键词",
+          "val": "",
+          "type": "text",
+          "desc": "仅匹配活动正文/完成说明（自动去HTML标签），用逗号分隔（如：巴林特,助人实践,请勿报名,请无视）。用于拦截标题未体现但正文有要求的课程"
+        },
+        {
+          "id": "bit_sc_blacklist_place_keywords",
+          "name": "地点黑名单关键词",
+          "val": "",
+          "type": "text",
+          "desc": "仅匹配时间地点、活动地址、签到地址，用逗号分隔（如：中关村,校外）。用于排除不想前往的校区或地点"
         },
         {
           "id": "bit_sc_debug",

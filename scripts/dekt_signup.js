@@ -18,6 +18,9 @@ const CONFIG = {
     notifyNoUpdateKey: "bit_sc_notify_no_update", // 无更新通知开关
     lastSignupKey: "bit_sc_last_signup", // 最后成功报名课程 Key (存为 JSON 对象 {id,title,time,user_id})
     blacklistKey: "bit_sc_blacklist",
+    blacklistKeywordsKey: "bit_sc_blacklist_keywords", // 标题黑名单关键词
+    blacklistBodyKeywordsKey: "bit_sc_blacklist_body_keywords", // 正文黑名单关键词
+    blacklistPlaceKeywordsKey: "bit_sc_blacklist_place_keywords", // 地点黑名单关键词
     
     // APIs
     applyUrl: "https://qcbldekt.bit.edu.cn/api/course/apply",
@@ -191,6 +194,14 @@ async function main() {
             newList.push(item);
         } else {
             if (Date.now() < targetTime) await waitAndLog(targetTime);
+            const skipReason = await shouldSkipBlacklistedSignup(courseId, title, headers);
+            if (skipReason) {
+                log(`🚫 命中${skipReason}，移出待报名列表，不提交报名: ${courseId}`);
+                hasChange = true;
+                $.msg($.name, "🚫 已按黑名单跳过", `课程: ${title}\nID: ${courseId}\n原因: ${skipReason}`, { "open-url": openUrl });
+                hasNotified = true;
+                continue;
+            }
             const result = await autoSignup(courseId, headers);
 
             if (result.success) {
@@ -279,6 +290,138 @@ async function getCourseInfo(courseId, headers) {
         console.log(`获取课程详情失败: ${e}`);
     }
     return null;
+}
+
+// 将富文本/HTML 正文转成纯文本，避免标签或实体导致关键词漏匹配
+function stripHtmlToText(value) {
+    if (value == null) return "";
+    if (Array.isArray(value)) {
+        return value.map(stripHtmlToText).filter(Boolean).join("\n");
+    }
+    if (typeof value === "object") {
+        for (const key of ["html", "content", "text", "value", "detail"]) {
+            if (value[key] != null) return stripHtmlToText(value[key]);
+        }
+        return "";
+    }
+    return String(value)
+        .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+        .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6]|\/tr)\b[^>]*>/gi, "\n")
+        .replace(/<[^>]+>/g, "")
+        .replace(/&nbsp;|&#160;|&#xa0;/gi, " ")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"')
+        .replace(/&#0?39;|&apos;/gi, "'")
+        .replace(/&amp;/gi, "&")
+        .replace(/[ \t\r\f\v]+/g, " ")
+        .replace(/ *\n+ */g, "\n")
+        .trim();
+}
+
+const COURSE_BODY_FIELDS = [
+    "body", "detail", "content", "description", "intro",
+    "course_detail", "course_content", "activity_detail", "activity_content",
+    "summary", "remark"
+];
+
+function collectCourseTextFields(source, scope) {
+    if (!source || typeof source !== "object") return [];
+    const keys = scope === "title"
+        ? ["title", "transcript_name"]
+        : scope === "place"
+            ? ["time_place", "activity_address", "sign_in_address"]
+            : [...COURSE_BODY_FIELDS, "complate_comment"];
+    const fields = [];
+    for (const key of keys) {
+        if (!(key in source)) continue;
+        const text = stripHtmlToText(source[key]);
+        if (text) fields.push({ field: key, text });
+    }
+    return fields;
+}
+
+function findKeywordInFields(fields, keywords) {
+    for (const { field, text } of fields) {
+        const keyword = keywords.find(kw => text.includes(kw));
+        if (keyword) return { keyword, field };
+    }
+    return null;
+}
+
+async function matchCourseBlacklist(course, titleKeywords, bodyKeywords, placeKeywords, headers, detailCache) {
+    if (!course) return null;
+    const titles = (Array.isArray(titleKeywords) ? titleKeywords : []).map(kw => String(kw).trim()).filter(Boolean);
+    const bodies = (Array.isArray(bodyKeywords) ? bodyKeywords : []).map(kw => String(kw).trim()).filter(Boolean);
+    const places = (Array.isArray(placeKeywords) ? placeKeywords : []).map(kw => String(kw).trim()).filter(Boolean);
+
+    if (titles.length > 0) {
+        const titleHit = findKeywordInFields(collectCourseTextFields(course, "title"), titles);
+        if (titleHit) return { ...titleHit, scope: "title" };
+    }
+    if (bodies.length === 0 && places.length === 0) return null;
+
+    if (bodies.length > 0) {
+        const bodyHit = findKeywordInFields(collectCourseTextFields(course, "body"), bodies);
+        if (bodyHit) return { ...bodyHit, scope: "body" };
+    }
+    if (places.length > 0) {
+        const placeHit = findKeywordInFields(collectCourseTextFields(course, "place"), places);
+        if (placeHit) return { ...placeHit, scope: "place" };
+    }
+
+    const hasEmbeddedBody = COURSE_BODY_FIELDS.some(
+        key => key in course && course[key] != null && (typeof course[key] === "object" || String(course[key]).trim() !== "")
+    );
+    if (hasEmbeddedBody || !headers) return null;
+
+    const detail = await fetchCourseDetailForBlacklist(course.id, headers, detailCache);
+    if (!detail) return null;
+    if (bodies.length > 0) {
+        const detailBodyHit = findKeywordInFields(collectCourseTextFields(detail, "body"), bodies);
+        if (detailBodyHit) return { ...detailBodyHit, scope: "body" };
+    }
+    if (places.length > 0) {
+        const detailPlaceHit = findKeywordInFields(collectCourseTextFields(detail, "place"), places);
+        if (detailPlaceHit) return { ...detailPlaceHit, scope: "place" };
+    }
+    return null;
+}
+
+async function fetchCourseDetailForBlacklist(courseId, headers, detailCache) {
+    const id = String(courseId);
+    if (!/^[1-9]\d*$/.test(id)) return null;
+    if (detailCache && typeof detailCache.get === "function" && detailCache.has(id)) {
+        return detailCache.get(id);
+    }
+    let detail = null;
+    try {
+        const resp = await httpGet(`https://qcbldekt.bit.edu.cn/api/course/info/${id}`, headers);
+        if (resp && resp.code === 200 && resp.data && typeof resp.data === "object") {
+            detail = resp.data;
+        }
+    } catch (e) {
+        log(`[ID:${id}] 获取课程详情以匹配黑名单失败: ${e}`);
+    }
+    if (detailCache && typeof detailCache.set === "function") {
+        detailCache.set(id, detail);
+    }
+    return detail;
+}
+
+// 到点报名前兜底检查：ID 黑名单、标题黑名单、正文黑名单、地点黑名单
+async function shouldSkipBlacklistedSignup(courseId, title, headers) {
+    const idStr = String(courseId);
+    const idBlacklist = String($.getdata(CONFIG.blacklistKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    if (idBlacklist.includes(idStr)) return "ID黑名单";
+    const titles = String($.getdata(CONFIG.blacklistKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    const bodies = String($.getdata(CONFIG.blacklistBodyKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    const places = String($.getdata(CONFIG.blacklistPlaceKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    if (titles.length === 0 && bodies.length === 0 && places.length === 0) return null;
+    const hit = await matchCourseBlacklist({ id: courseId, title }, titles, bodies, places, headers, null);
+    if (!hit) return null;
+    const scopeLabel = ({title: "标题", body: "正文", place: "地点"})[hit.scope] || hit.scope;
+    return `${scopeLabel}黑名单[${hit.keyword}]`;
 }
 
 // 接口只读；确认不到状态时不提交报名。
