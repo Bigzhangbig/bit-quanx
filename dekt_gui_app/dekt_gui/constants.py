@@ -14,3 +14,7 @@ STATUS_MAP = {
     2: "进行中",
     3: "已结束",
 }
+
+# 新版签到接口尚未完成抓包验证，验证前统一禁用签到/签退入口。
+SIGN_ACTIONS_ENABLED = False
+SIGN_DISABLED_MESSAGE = "签到/签退功能已暂时禁用，待新接口验证后恢复。"

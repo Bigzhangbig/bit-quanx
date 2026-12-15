@@ -9,6 +9,7 @@ ImageMixin.
 
 from __future__ import annotations
 
+import json
 import re
 from html import escape
 from typing import Any
@@ -31,6 +32,38 @@ class DetailMixin:
             if text and text.lower() not in {"none", "null"}:
                 return text
         return ""
+
+    def _format_limit_value(self: Any, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, list):
+            return "、".join(str(item).strip() for item in value if str(item).strip())
+        text = str(value).strip()
+        if not text or text.lower() in {"none", "null", "[]"}:
+            return ""
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return text
+            if isinstance(parsed, list):
+                return "、".join(str(item).strip() for item in parsed if str(item).strip())
+        return text
+
+    def _limit_lines(self: Any, course_obj: dict[str, Any]) -> list[str]:
+        specs = (
+            ("学院限制", ["college_limit", "college", "academy_limit"]),
+            ("年级限制", ["grade_limit", "grade"]),
+            ("类型限制", ["type_limit", "student_type_limit", "student_type"]),
+        )
+        lines: list[str] = []
+        for label, keys in specs:
+            for key in keys:
+                text = self._format_limit_value(course_obj.get(key))
+                if text:
+                    lines.append(f"{label}：{text}")
+                    break
+        return lines
 
     def _parse_duration_minutes(self: Any, value: Any) -> int | None:
         if value is None:
@@ -352,17 +385,7 @@ class DetailMixin:
             f"报名状态：{enroll_text}",
         ]
 
-        college_limit = self._first_non_empty(course_obj, ['college_limit', 'college', 'academy_limit'])
-        grade_limit = self._first_non_empty(course_obj, ['grade_limit', 'grade'])
-        type_limit = self._first_non_empty(course_obj, ['type_limit', 'student_type_limit'])
-
-        section_limit_lines: list[str] = []
-        if college_limit:
-            section_limit_lines.append(f"学院限制：{college_limit}")
-        if grade_limit:
-            section_limit_lines.append(f"年级限制：{grade_limit}")
-        if type_limit:
-            section_limit_lines.append(f"类型限制：{type_limit}")
+        section_limit_lines = self._limit_lines(course_obj)
 
         detail_text = self._activity_detail_text(course_obj)
         cover_url = self._cover_url(course_obj)

@@ -71,7 +71,7 @@ from .calendar_utils import (
 )
 from .calendar_state import apply_enrollment_delta
 from .config import AppConfig, load_config, save_config
-from .constants import CATEGORIES, STATUS_MAP
+from .constants import CATEGORIES, SIGN_ACTIONS_ENABLED, SIGN_DISABLED_MESSAGE, STATUS_MAP
 from .ics_exporter import export_events_to_ics_file
 from .qrcode_dialog import QRCodeDialog
 from .worker import Worker
@@ -334,9 +334,11 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
         row = QHBoxLayout(controls)
         refresh_btn = QPushButton("刷新活动")
         refresh_btn.clicked.connect(self.on_sign_refresh)
-        signin_btn = QPushButton("签到")
+        signin_btn = QPushButton("签到（已禁用）")
+        signin_btn.setEnabled(SIGN_ACTIONS_ENABLED)
         signin_btn.clicked.connect(lambda: self.on_sign_action("signIn"))
-        signout_btn = QPushButton("签退")
+        signout_btn = QPushButton("签退（已禁用）")
+        signout_btn.setEnabled(SIGN_ACTIONS_ENABLED)
         signout_btn.clicked.connect(lambda: self.on_sign_action("signOut"))
         row.addWidget(refresh_btn)
         row.addWidget(signin_btn)
@@ -596,6 +598,10 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
         return start_dt <= now <= end_dt
 
     def on_sign_action(self, action: str) -> None:
+        if not SIGN_ACTIONS_ENABLED:
+            QMessageBox.information(self, "提示", SIGN_DISABLED_MESSAGE)
+            return
+
         row = self.sign_table.currentRow()
         if row < 0:
             QMessageBox.warning(self, "提示", "请先选择一条活动")
@@ -633,6 +639,9 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
         fallback_obj: dict[str, Any],
         insecure: bool,
     ) -> tuple[bool, str]:
+        if not SIGN_ACTIONS_ENABLED:
+            return False, SIGN_DISABLED_MESSAGE
+
         _ok_info, _msg_info, info = get_checkin_info(
             token=token,
             course_id=course_id,

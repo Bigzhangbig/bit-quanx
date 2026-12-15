@@ -2,6 +2,7 @@
  * 脚本名称：北理工第二课堂签到
  * 作者：Gemini for User
  * 描述：自动检查已报名课程并进行签到/签退。
+ * 注意：签到/签退功能当前已默认禁用（CONFIG.enableSignIn = false），等待新版接口抓包验证后再开启。
  *
  * [task_local]
  * # 签到脚本 (默认关闭，需手动运行或开启)
@@ -58,6 +59,7 @@ function log(...args) {
 }
 
 const CONFIG = {
+    enableSignIn: false, // 总开关：新版签到接口验证前先禁用，恢复时改为 true
     tokenKey: "bit_sc_token",
     autoSignAllKey: "bit_sc_auto_sign_all",
     runtimeIdsKey: "bit_sc_runtime_sign_ids",
@@ -107,6 +109,10 @@ function notify(title, subtitle = "", body = "", options = {}) {
 main().finally(() => $.done());
 
 async function main() {
+    if (!CONFIG.enableSignIn) {
+        log("⏸ 签到/签退功能已暂时禁用（等待新接口抓包验证），本次未发起任何请求。");
+        return;
+    }
     try {
         const { token, headers, autoSignAll, targetIds } = getEnvConfig();
         if (!token) {

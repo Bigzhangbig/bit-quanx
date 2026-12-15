@@ -41,7 +41,7 @@ from .calendar_utils import (
     parse_event_from_list_courses,
     parse_event_from_list_my_courses,
 )
-from .constants import CATEGORIES
+from .constants import CATEGORIES, SIGN_ACTIONS_ENABLED, SIGN_DISABLED_MESSAGE
 from .ics_exporter import export_events_to_ics_file
 from .worker import Worker
 
@@ -217,11 +217,14 @@ class CalendarMixin:
 
     def on_calendar_checkin(self: Any, course_id: int) -> None:
         """日历打卡（签到/签退）。"""
-        QMessageBox.information(self, "提示", "打卡功能目前不可用，请等待修复。")
+        QMessageBox.information(self, "提示", SIGN_DISABLED_MESSAGE)
         return
 
     def _do_checkin(self: Any, token: str, course_id: int, insecure: bool) -> tuple[bool, str, dict]:
         """执行打卡。"""
+        if not SIGN_ACTIONS_ENABLED:
+            return False, SIGN_DISABLED_MESSAGE, {}
+
         ok, msg, checkin_info = get_checkin_info(token, course_id, 12.0, insecure)
         if not ok:
             return False, f"获取打卡信息失败: {msg}", {}

@@ -670,16 +670,36 @@ function httpRequestWithRetry(method, options, timeout, retries) {
     });
 }
 
+// 接口的 college / grade / student_type 可能是数组、JSON 字符串（如 "[]"）或 null。
+function normalizeFilterList(value) {
+    if (value == null || value === "") return [];
+    if (Array.isArray(value)) return value;
+    if (typeof value === "string") {
+        const text = value.trim();
+        if (!text || text === "[]") return [];
+        if (text.startsWith("[")) {
+            try {
+                const parsed = JSON.parse(text);
+                return Array.isArray(parsed) ? parsed : [text];
+            } catch (_) {
+                return [text];
+            }
+        }
+        return [text];
+    }
+    return [value];
+}
+
 function matchesCourseFilters(course, filterCollege, filterGrade, filterType) {
     let isMatch = true;
 
     // 1. 学院筛选
     if (filterCollege !== "不限") {
-        const collegeList = course.college || [];
+        const collegeList = normalizeFilterList(course.college);
 
         // 课程未限制学院(列表为空)视为匹配；限制了则必须命中目标学院。
         const isUnlimited = collegeList.length === 0;
-        const isTargeted = collegeList.some(c => c.includes(filterCollege));
+        const isTargeted = collegeList.some(c => String(c).includes(filterCollege));
         if (!isUnlimited && !isTargeted) {
             isMatch = false;
         }
@@ -688,18 +708,18 @@ function matchesCourseFilters(course, filterCollege, filterGrade, filterType) {
     // 2. 年级筛选 (例如 "2025级" -> 2025)
     if (isMatch && filterGrade !== "不限") {
         const targetGrade = parseInt(String(filterGrade).replace("级", ""), 10);
-        const gradeList = course.grade || [];
+        const gradeList = normalizeFilterList(course.grade);
         // gradeList 为空通常表示不限年级，视为匹配。
-        if (gradeList.length > 0 && !gradeList.includes(targetGrade)) {
+        if (gradeList.length > 0 && !gradeList.some(g => Number(String(g).replace("级", "")) === targetGrade)) {
             isMatch = false;
         }
     }
 
     // 3. 类型筛选 (例如 "本科生")
     if (isMatch && filterType !== "不限") {
-        const typeList = course.student_type || [];
+        const typeList = normalizeFilterList(course.student_type);
         // typeList 为空通常表示不限类型，视为匹配。
-        if (typeList.length > 0 && !typeList.includes(filterType)) {
+        if (typeList.length > 0 && !typeList.some(t => String(t) === filterType)) {
             isMatch = false;
         }
     }

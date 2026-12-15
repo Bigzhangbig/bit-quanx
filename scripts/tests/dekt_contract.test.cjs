@@ -96,3 +96,23 @@ test('scheduled signup uses the personal status and does not keep a burst path',
   assert.equal((await signup(42, {})).success, true);
   assert.equal(writes, 1);
 });
+
+function loadMonitorFilters() {
+  return helpers(monitor, 'function normalizeFilterList', 'function parseDurationMinutes', {}, 'matchesCourseFilters');
+}
+
+test('monitor filters treat captured empty-string arrays as unrestricted instead of crashing', () => {
+  const matches = loadMonitorFilters();
+  // 2026-12-15 抓包真实形态：college / grade / student_type 为字符串 "[]"
+  const captured = {college: '[]', grade: '[]', student_type: '[]'};
+  assert.equal(matches(captured, '特立书院', '2026级', '本科生'), true);
+});
+
+test('monitor filters match real arrays, JSON-encoded arrays, and nullish limits', () => {
+  const matches = loadMonitorFilters();
+  assert.equal(matches({college: ['特立书院'], grade: [2026], student_type: ['本科生']}, '特立', '2026级', '本科生'), true);
+  assert.equal(matches({college: ['特立书院'], grade: [2026], student_type: ['本科生']}, '中关村', '不限', '不限'), false);
+  assert.equal(matches({college: '[]', grade: [2026], student_type: ['本科生']}, '不限', '2025级', '不限'), false);
+  assert.equal(matches({college: '["特立书院"]', grade: '["2026"]', student_type: '["本科生"]'}, '特立书院', '2026级', '本科生'), true);
+  assert.equal(matches({college: null, grade: undefined, student_type: ''}, '特立书院', '2026级', '本科生'), true);
+});
