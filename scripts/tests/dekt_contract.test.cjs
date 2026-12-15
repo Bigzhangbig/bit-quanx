@@ -239,8 +239,8 @@ test('monitor checkCourses skips unapproved, title-blacklisted, and body-blackli
   };
   const ongoing = [
     {id: 201, title: '单词打卡活动奖励', college: '[]', grade: '[]', student_type: '[]'},
-    {id: 202, title: '普通标题甲', college: '[]', grade: '[]', student_type: '[]'},
-    {id: 203, title: '正常活动', college: '[]', grade: '[]', student_type: '[]'},
+    {id: 202, title: '普通标题甲', sign_start_time: '2026-12-15 11:00', college: '[]', grade: '[]', student_type: '[]'},
+    {id: 203, title: '正常活动', sign_start_time: '2026-12-15 11:00', college: '[]', grade: '[]', student_type: '[]'},
     {id: 205, title: '未审核班级活动', approval_status: 0, status: 0, college: '[]', grade: '[]', student_type: '[]'},
   ];
   const upcoming = [
@@ -249,6 +249,7 @@ test('monitor checkCourses skips unapproved, title-blacklisted, and body-blackli
   ];
   const scope = {
     CONFIG,
+    Date: createFakeDate(FIXED_NOW),
     console: {log() {}, error() {}},
     setTimeout: (fn) => { fn(); return 0; },
     $: {
@@ -380,4 +381,144 @@ test('BoxJS, task.json, and QX header URLs point to existing repo files (no 404:
     const source = fs.readFileSync(path.join(repoRoot, 'scripts', file), 'utf8');
     checkText(source.slice(0, source.indexOf('*/') + 2), `scripts/${file} header`);
   }
+});
+
+const FIXED_NOW = new Date('2026-12-15T12:00:00+08:00').getTime();
+
+function createFakeDate(nowMs) {
+  return class extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [nowMs]));
+    }
+    static now() { return nowMs; }
+  };
+}
+
+function loadMonitorScope(extraScope = {}) {
+  const fnStart = monitor.indexOf('function normalizeFilterList');
+  const fnEnd = monitor.indexOf('function parseDurationMinutes', fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart);
+  const scope = {Date: createFakeDate(FIXED_NOW), ...extraScope};
+  vm.runInNewContext(
+    monitor.slice(fnStart, fnEnd) + '\nthis.isRecentlyStartedSignup = isRecentlyStartedSignup;',
+    scope,
+  );
+  return scope;
+}
+
+async function runMonitorCheckCourses({store = {}, ongoing = [], upcoming = [], nowMs = FIXED_NOW} = {}) {
+  const fullStore = {bit_sc_token: 'fixture', bit_sc_signup_list: '[]', ...store};
+  const notices = [];
+  const signedUp = [];
+  const logs = [];
+  const CONFIG = {
+    tokenKey: 'bit_sc_token', cacheKey: 'bit_sc_cache', debugKey: 'bit_sc_debug',
+    pickupKey: 'bit_sc_pickup_mode', notifyNoUpdateKey: 'bit_sc_notify_no_update',
+    delayKey: 'bit_sc_random_delay', signupListKey: 'bit_sc_signup_list',
+    filterCollegeKey: 'bit_sc_filter_college', filterGradeKey: 'bit_sc_filter_grade',
+    filterTypeKey: 'bit_sc_filter_type', filterAutoBlacklistCategoriesKey: 'bit_sc_auto_blacklist_categories',
+    blacklistKey: 'bit_sc_blacklist', blacklistKeywordsKey: 'bit_sc_blacklist_keywords',
+    blacklistBodyKeywordsKey: 'bit_sc_blacklist_body_keywords',
+    blacklistPlaceKeywordsKey: 'bit_sc_blacklist_place_keywords',
+    categories: [{id: 1, name: '理想信念'}], statusMap: {1: '未开始', 2: '进行中'},
+    requestTimeoutMs: 50,
+  };
+  const scope = {
+    CONFIG,
+    Date: createFakeDate(nowMs),
+    console: {log: (...a) => logs.push(a.join(' ')), error() {}},
+    setTimeout: (fn) => { fn(); return 0; },
+    $: {
+      getdata: (key) => fullStore[key],
+      setdata: (val, key) => { fullStore[key] = val; },
+      msg: (...args) => notices.push(args.join(' ')),
+      done() {},
+    },
+    getWechatJumpLink: async () => 'weixin://',
+    getUserIdFromApi: async () => '123',
+    checkSignupList: async () => {},
+    autoSignup: async (id) => { signedUp.push(id); return {success: true, message: '报名成功'}; },
+    getDurationIfTime: () => null,
+    addToBlacklist: () => '',
+    finishOnce() {},
+    async httpGet(url) {
+      if (url.includes('/api/course/list?')) {
+        const status = Number(new URL(url).searchParams.get('sign_status'));
+        return {code: 200, data: {items: status === 1 ? upcoming : ongoing}};
+      }
+      return {code: 200, data: {id: 1, body: ''}};
+    },
+  };
+  const fnStart = monitor.indexOf('function normalizeFilterList');
+  const fnEnd = monitor.indexOf('function parseDurationMinutes', fnStart);
+  const mainStart = monitor.indexOf('async function checkCourses');
+  const mainEnd = monitor.indexOf('// 接口只读；确认不到状态时不提交报名。', mainStart);
+  vm.runInNewContext(
+    monitor.slice(fnStart, fnEnd) + '\n' + monitor.slice(mainStart, mainEnd) + '\nthis.checkCourses = checkCourses;',
+    scope,
+  );
+  await scope.checkCourses();
+  return {store: fullStore, notices, signedUp, logs};
+}
+
+test('isRecentlyStartedSignup accepts only courses whose signup opened within 24 hours', () => {
+  const {isRecentlyStartedSignup} = loadMonitorScope();
+  assert.equal(isRecentlyStartedSignup({sign_start_time: '2026-12-15 11:30'}, FIXED_NOW), true);
+  assert.equal(isRecentlyStartedSignup({sign_start_time: '2026-12-14 12:00:00'}, FIXED_NOW), true);
+  assert.equal(isRecentlyStartedSignup({sign_start_time: '2026-12-14 11:59'}, FIXED_NOW), false);
+  assert.equal(isRecentlyStartedSignup({sign_start_time: '2026-10-20 12:00'}, FIXED_NOW), false);
+  assert.equal(isRecentlyStartedSignup({sign_start_time: '2026-12-15 14:00'}, FIXED_NOW), false);
+  assert.equal(isRecentlyStartedSignup({sign_start_time: 'not-a-date'}, FIXED_NOW), false);
+  assert.equal(isRecentlyStartedSignup({}, FIXED_NOW), false);
+});
+
+test('with pickup disabled, only new courses opened within 24h auto-signup; first-run and long-running ones never do', async () => {
+  const fresh = {id: 3010, title: '刚开放报名', sign_start_time: '2026-12-15 11:00', college: '[]', grade: '[]', student_type: '[]'};
+  const dayOld = {id: 3011, title: '昨天已开放', sign_start_time: '2026-12-14 10:00', college: '[]', grade: '[]', student_type: '[]'};
+  const longRunning = {id: 2182, title: '红色传承·烽火宣行', sign_start_time: '2026-10-20 12:00', college: '[]', grade: '[]', student_type: '[]'};
+
+  // 首次运行（无缓存）：即使 1 小时前刚开放，也不自动报名存量活动，但要建立缓存并通知
+  const firstRun = await runMonitorCheckCourses({ongoing: [fresh]});
+  assert.deepEqual(firstRun.signedUp, []);
+  assert.deepEqual(JSON.parse(firstRun.store.bit_sc_cache), {'1': 3010});
+  assert.match(firstRun.notices.join('\n'), /刚开放报名/);
+
+  // 已有缓存 + 关闭捡漏：只自动报 24h 内新开放的；新出现在列表但早已开放的老活动仅通知不报名
+  const normal = await runMonitorCheckCourses({
+    store: {bit_sc_cache: '{"1": 3000}'},
+    ongoing: [fresh, dayOld, {...longRunning, id: 3012}],
+  });
+  assert.deepEqual(normal.signedUp, [3010]);
+  assert.ok(normal.logs.some(l => l.includes('尝试自动报名(新发布活动)')));
+  assert.match(normal.notices.join('\n'), /昨天已开放/);
+  assert.match(normal.notices.join('\n'), /红色传承/);
+  assert.match(normal.notices.join('\n'), /未开启捡漏且非24小时内新开放/);
+  assert.deepEqual(JSON.parse(normal.store.bit_sc_cache), {'1': 3012});
+
+  // 缓存停在 2100 时遇到长期活动 2182：不自动报名，但仍推进缓存
+  const staleCache = await runMonitorCheckCourses({
+    store: {bit_sc_cache: '{"1": 2100}'},
+    ongoing: [longRunning],
+  });
+  assert.deepEqual(staleCache.signedUp, []);
+  assert.match(staleCache.notices.join('\n'), /红色传承/);
+  assert.deepEqual(JSON.parse(staleCache.store.bit_sc_cache), {'1': 2182});
+
+  // 已有缓存 + 开启捡漏：进行中有名额的老活动仍按捡漏自动报名
+  const pickup = await runMonitorCheckCourses({
+    store: {bit_sc_cache: '{"1": 3000}', bit_sc_pickup_mode: 'true'},
+    ongoing: [{...longRunning, surplus: 2}],
+  });
+  assert.deepEqual(pickup.signedUp, [2182]);
+  assert.ok(pickup.logs.some(l => l.includes('尝试自动报名(捡漏模式)')));
+});
+
+test('ID-blacklisted courses still advance and persist cache even without update notifications', async () => {
+  const result = await runMonitorCheckCourses({
+    store: {bit_sc_cache: '{"1": 3000}', bit_sc_blacklist: '3010'},
+    upcoming: [{id: 3010, title: '已拉黑活动', sign_start_time: '2026-12-16 10:00'}],
+  });
+  assert.deepEqual(result.signedUp, []);
+  assert.deepEqual(result.notices, []);
+  assert.deepEqual(JSON.parse(result.store.bit_sc_cache), {'1': 3010});
 });

@@ -242,7 +242,8 @@ function normalizeAuthToken(token) {
 
     // 遍历所有栏目
     for (let cat of CONFIG.categories) {
-        let maxIdInThisLoop = cache[cat.id] || 0;
+        const cachedCategoryMaxId = Number(cache[cat.id]) || 0;
+        let maxIdInThisLoop = cachedCategoryMaxId;
         
         // 遍历状态：未开始(1), 进行中(2)
         for (let status of [1, 2]) {
@@ -291,6 +292,12 @@ function normalizeAuthToken(token) {
 
                     // 遍历返回的课程
                     for (let course of courses) {
+                        // 只要拉到课程就先推进最大 ID 缓存（含黑名单/未审核/被筛选活动），避免下次重复当成新 ID
+                        const courseIdNum = Number(course.id);
+                        if (Number.isFinite(courseIdNum) && courseIdNum > maxIdInThisLoop) {
+                            maxIdInThisLoop = courseIdNum;
+                        }
+
                         // 黑名单检查(ID)
                         if (blacklist.includes(course.id.toString())) {
                             if (isDebug) console.log(`[Debug][${cat.name}][ID:${course.id}] 在黑名单(ID)中，跳过: ${course.title || '未知名称'}`);
@@ -317,6 +324,8 @@ function normalizeAuthToken(token) {
                         );
                         const isCategoryAllowedForAuto = !isCategoryBlacklisted;
                         const isPickupTarget = isPickupMode && status === 2 && !rowClaimsEnrollment && surplus > 0 && isCategoryAllowedForAuto;
+                        // 抢新保护：仅在该栏目已有历史缓存、发现新 ID 且报名在 24h 内刚开放时自动抢报；首次运行/长期活动不自动报
+                        const isFreshSignupTarget = status === 2 && cachedCategoryMaxId > 0 && isNew && isRecentlyStartedSignup(course, Date.now());
 
                         // 如果课程ID大于缓存的ID，则是新课程；或者是捡漏模式下的捡漏目标；或者是未开始的课程(确保加入列表)
                         if (isNew || isPickupTarget || (status === 1)) {
@@ -385,8 +394,9 @@ function normalizeAuthToken(token) {
                                     // 进行中的课程，尝试自动报名
                                     let signupResultMsg = "";
                                     // 已有报名策略不变，实际写入还须通过个人状态预检。
-                                    if (!rowClaimsEnrollment && isCategoryAllowedForAuto && (isPickupMode || isNew)) {
-                                        console.log(`[Monitor][${cat.name}][ID:${course.id}] 尝试自动报名(新课程或捡漏): ${title}`);
+                                    if (!rowClaimsEnrollment && isCategoryAllowedForAuto && (isPickupTarget || isFreshSignupTarget)) {
+                                        const triggerLabel = isPickupTarget ? "捡漏模式" : "新发布活动";
+                                        console.log(`[Monitor][${cat.name}][ID:${course.id}] 尝试自动报名(${triggerLabel}): ${title}`);
                                         const signupRes = await autoSignup(course.id, token, headers);
                                         
                                         if (signupRes.success) {
@@ -421,8 +431,8 @@ function normalizeAuthToken(token) {
                                         signupResultMsg = `\n⚠️ 已报名，跳过`;
                                     } else if (!isCategoryAllowedForAuto) {
                                         signupResultMsg = `\n⚠️ 在自动报名栏目黑名单中，跳过自动报名`;
-                                    } else if (!isPickupMode && !isNew) {
-                                        signupResultMsg = `\n⚠️ 未开启捡漏模式，跳过报名`;
+                                    } else if (!isPickupMode) {
+                                        signupResultMsg = `\n⚠️ 未开启捡漏且非24小时内新开放，跳过自动报名`;
                                     }
                                     
                                     if (isNew) {
@@ -439,11 +449,6 @@ function normalizeAuthToken(token) {
                                 }
                             } else {
                                 if (isDebug && isNew) console.log(`[Debug][${cat.name}][ID:${course.id}] 发现新课程(被筛选过滤): ${course.title}`);
-                            }
-                            
-                            // 更新当前循环发现的最大ID
-                            if (course.id > maxIdInThisLoop) {
-                                maxIdInThisLoop = course.id;
                             }
                         }
                     }
@@ -491,10 +496,12 @@ function normalizeAuthToken(token) {
         }
     }
 
+    // 无论是否有通过筛选的新课程通知，只要见过新 ID 就保存缓存，避免下次重复把老活动当新活动
+    $.setdata(JSON.stringify(cache), CONFIG.cacheKey);
+
     // 如果有更新，发送通知并保存新缓存
     if (hasUpdate) {
         $.msg("🆕 发现新课程", "", notifyMsg, { "open-url": openUrl });
-        $.setdata(JSON.stringify(cache), CONFIG.cacheKey);
     } else {
         // Debug 模式下无新课程不发送通知，仅打印日志
         if (isNotifyNoUpdate) {
@@ -811,6 +818,26 @@ function isCourseApproved(course) {
         if (Number(course.status) === 0) return false;
     }
     return true;
+}
+
+// 兼容 iOS JavaScriptCore：将 "2026-12-15 20:49" 转为 "2026/12/15 20:49" 再解析
+function parseCourseTimeMs(value) {
+    if (value === undefined || value === null || value === "") return null;
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    const text = String(value).trim();
+    if (!text) return null;
+    const normalized = /^\d{4}-\d{2}-\d{2}/.test(text) ? text.replace(/-/g, "/").replace("T", " ") : text;
+    const ms = new Date(normalized).getTime();
+    return Number.isNaN(ms) ? null : ms;
+}
+
+// 仅当报名开始时间在最近 24 小时内（允许 5 分钟时钟误差）才视为“新开放报名”，防止长期活动/时间缺失被误抢
+function isRecentlyStartedSignup(course, nowMs, maxAgeMs = 24 * 60 * 60 * 1000) {
+    if (!course || typeof course !== "object") return false;
+    const signStartMs = parseCourseTimeMs(course.sign_start_time);
+    if (signStartMs === null) return false;
+    const ageMs = nowMs - signStartMs;
+    return ageMs >= -5 * 60 * 1000 && ageMs <= maxAgeMs;
 }
 
 async function fetchCourseDetailForBlacklist(courseId, headers, detailCache) {
