@@ -4,10 +4,10 @@
  * 用法：node local_sync_gist.js
  */
 const fs = require('fs');
-const path = require('path');
 const https = require('https');
+const { resolveEnvFile } = require('./local_env_path');
 
-const envFilePath = path.join(__dirname, '.env');
+const envFilePath = resolveEnvFile();
 
 function loadEnv() {
     if (fs.existsSync(envFilePath)) {
@@ -36,7 +36,7 @@ function saveEnv(data) {
         .map(([key, val]) => `${key}=${val}`)
         .join('\n');
     fs.writeFileSync(envFilePath, content);
-    console.log("[System] .env updated.");
+    console.log(`[System] .env updated: ${envFilePath}`);
 }
 
 async function syncFromGist() {
@@ -51,6 +51,7 @@ async function syncFromGist() {
         return;
     }
 
+    console.log(`[System] Using env file: ${envFilePath}`);
     console.log(`[System] Fetching Gist: ${gistId}...`);
 
     const options = {

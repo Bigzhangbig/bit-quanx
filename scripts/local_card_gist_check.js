@@ -4,10 +4,10 @@
  * 用法：pwsh 中执行：node .\local_card_gist_check.js
  */
 const fs = require('fs');
-const path = require('path');
 const https = require('https');
+const { resolveEnvFile } = require('./local_env_path');
 
-const envFilePath = path.join(__dirname, '.env');
+const envFilePath = resolveEnvFile();
 
 function loadEnv() {
   if (!fs.existsSync(envFilePath)) return {};
@@ -78,6 +78,7 @@ function fetchGist(gistId, filename, token) {
   }
 
   try {
+    console.log(`[Env] 使用配置文件: ${envFilePath}`);
     console.log(`[Gist] 读取 ${gistId}/${filename} ...`);
     const content = await fetchGist(gistId, filename, token);
     if (!content) {

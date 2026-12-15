@@ -7,8 +7,8 @@
  */
 
 const fs = require('fs');
-const path = require('path');
 const https = require('https');
+const { resolveEnvFile } = require('./local_env_path');
 
 function parseArgs(argv) {
   const out = { rounds: 3, timeout: 12000 };
@@ -29,7 +29,7 @@ function parseArgs(argv) {
 }
 
 function readEnvMap() {
-  const file = path.join(__dirname, '.env');
+  const file = resolveEnvFile();
   if (!fs.existsSync(file)) return {};
   const map = {};
   const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);

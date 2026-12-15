@@ -46,7 +46,7 @@ const JSESSIONID = $.getdata('social_jsessionid');
 if (!JSESSIONID) {
     console.error('[Error] 未配置 social_jsessionid');
     console.error('  请在 Gist 的 bit_cookies.json 中添加 "social_jsessionid" 字段，');
-    console.error('  或直接写入 scripts/.env：social_jsessionid=你的值');
+    console.error(`  或直接写入本地 .env（${require('./local_env_path').resolveEnvFile()}）：social_jsessionid=你的值`);
     process.exit(1);
 }
 

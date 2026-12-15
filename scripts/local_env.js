@@ -17,19 +17,19 @@
  * - done(val)：标记脚本执行完成
  * 
  * 注意：
- * - 配置文件路径为项目根目录下的 .env
+ * - 配置文件按顺序查找：仓库根目录 .env -> dekt_gui_app/.env -> scripts/.env
  * - 自动处理 gzip/deflate/br 压缩响应
  */
 
 const fs = require('fs');
-const path = require('path');
 const https = require('https');
 const zlib = require('zlib');
+const { resolveEnvFile } = require('./local_env_path');
 
 class Env {
     constructor(name) {
         this.name = name;
-        this.dataFile = path.join(__dirname, '.env');
+        this.dataFile = resolveEnvFile();
         this.data = this.loadData();
     }
 

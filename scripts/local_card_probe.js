@@ -14,8 +14,9 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const zlib = require('zlib');
+const { resolveEnvFile } = require('./local_env_path');
 
-const ENV_PATH = path.join(__dirname, '.env');
+const ENV_PATH = resolveEnvFile();
 
 function loadEnv() {
   if (!fs.existsSync(ENV_PATH)) return {};

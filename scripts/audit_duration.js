@@ -20,10 +20,10 @@
 const fs = require('fs');
 const https = require('https');
 const zlib = require('zlib');
-const path = require('path');
+const { resolveEnvFile } = require('./local_env_path');
 
 function loadEnv() {
-  const file = path.join(__dirname, '.env');
+  const file = resolveEnvFile();
   const data = {};
   if (fs.existsSync(file)) {
     fs.readFileSync(file, 'utf8').split(/\r?\n/).forEach(line => {
