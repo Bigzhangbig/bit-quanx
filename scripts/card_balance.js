@@ -4,7 +4,7 @@
  * 描述：每日定时查询校园卡余额，低于设定值时发送通知。
  * 
  * [task_local]
- * 0 12 * * * https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/card_balance.js, tag=校园卡余额监控, enabled=true
+ * 0 12 * * * https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/card_balance.js, tag=校园卡余额监控, enabled=true
  * */
 
 const $ = new Env("北理工校园卡余额");

@@ -349,3 +349,35 @@ test('scheduled signup re-checks ID, title, and body blacklists before submittin
   assert.equal(await scope.shouldSkip(209, '正常讲座', {}), null);
   assert.deepEqual(writes, []);
 });
+
+test('BoxJS, task.json, and QX header URLs point to existing repo files (no 404: Not Found)', () => {
+  const repoRoot = path.resolve(__dirname, '../..');
+  const repoUrlPattern = /https:\/\/(?:raw\.githubusercontent\.com|github\.com)\/Bigzhangbig\/(?:bit-dekt-quanx|bit-quanx)\/(?:raw\/refs\/heads\/)?main\/([^\s",;)\\]+)/g;
+  const checkText = (text, origin) => {
+    let decoded = text;
+    try { decoded = decodeURIComponent(text); } catch (_) {}
+    for (const match of decoded.matchAll(repoUrlPattern)) {
+      const relPath = match[1];
+      assert.ok(
+        fs.existsSync(path.join(repoRoot, relPath)) && fs.statSync(path.join(repoRoot, relPath)).isFile(),
+        `${origin} points to missing repo file: ${relPath} (QX would execute "404: Not Found" and throw SyntaxError: Unexpected token ':')`,
+      );
+    }
+  };
+  const walkStrings = (value, origin) => {
+    if (typeof value === 'string') return checkText(value, origin);
+    if (Array.isArray(value)) return value.forEach((item, i) => walkStrings(item, `${origin}[${i}]`));
+    if (value && typeof value === 'object') {
+      for (const [k, v] of Object.entries(value)) walkStrings(v, `${origin}.${k}`);
+    }
+  };
+
+  walkStrings(JSON.parse(fs.readFileSync(path.join(repoRoot, 'boxjs.json'), 'utf8')), 'boxjs.json');
+  walkStrings(JSON.parse(fs.readFileSync(path.join(repoRoot, 'task.json'), 'utf8')), 'task.json');
+
+  for (const file of fs.readdirSync(path.join(repoRoot, 'scripts'))) {
+    if (!file.endsWith('.js')) continue;
+    const source = fs.readFileSync(path.join(repoRoot, 'scripts', file), 'utf8');
+    checkText(source.slice(0, source.indexOf('*/') + 2), `scripts/${file} header`);
+  }
+});

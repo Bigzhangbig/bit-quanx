@@ -15,7 +15,7 @@
  * 
  * [task_local]
  * # 取消报名 (手动运行)
- * 0 0 1 1 * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/dekt_unenroll.js, tag=第二课堂取消报名, enabled=false
+ * 0 0 1 1 * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_unenroll.js, tag=第二课堂取消报名, enabled=false
  * 
  * [mitm]
  * hostname = qcbldekt.bit.edu.cn

@@ -4,7 +4,7 @@
  * 描述：查看个人报名列表，若有待签到/签退活动且在时间内，发送通知并复制二维码链接。
  * 
  * [task_local]
- * 0 8-22 * * * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/dekt_my_activities.js, tag=第二课堂我的活动, enabled=true
+ * 0 8-22 * * * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_my_activities.js, tag=第二课堂我的活动, enabled=true
  */
 
 const EnvCtor = (typeof global !== 'undefined' && global.Env) ? global.Env : Env;

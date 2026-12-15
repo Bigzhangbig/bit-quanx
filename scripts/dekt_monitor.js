@@ -4,7 +4,7 @@
  * 描述：定时监控第二课堂的新活动，支持筛选和自动报名（捡漏）。
  * 
  * [task_local]
- * 30 8-22/2 * * * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/dekt_monitor.js, tag=第二课堂监控, enabled=true
+ * 30 8-22/2 * * * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_monitor.js, tag=第二课堂监控, enabled=true
  * */
 
 const $ = new Env("北理工第二课堂");

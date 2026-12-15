@@ -6,11 +6,9 @@
   "repo": "https://github.com/Bigzhangbig/bit-dekt-quanx",
   "onInstall": {
     "title": "安装重写规则 - Install Rewrite Rules",
-    "message": "是否自动安装仓库内的 Quantumult X / Loon / Surge 重写配置？",
+    "message": "是否自动安装仓库内的 Quantumult X 重写配置？（当前脚本仅支持 Quantumult X）",
     "install": {
-      "QuanX": "quantumult-x:///add-resource?remote-resource=%7B%22rewrite_remote%22%3A%5B%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fbox%2Frewrite%2Fbit-dekt-quanx.rewrite.quanx.conf%22%2C%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fcard_rewrite.snippet%22%5D%7D",
-      "Loon": "loon://import?plugin=https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/box/rewrite/bit-dekt-quanx.rewrite.loon.plugin,https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/card_rewrite.snippet",
-      "Surge": "surge:///install-module?url=https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/box/rewrite/bit-dekt-quanx.rewrite.surge.sgmodule,https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/card_rewrite.snippet"
+      "QuanX": "quantumult-x:///add-resource?remote-resource=%7B%22rewrite_remote%22%3A%5B%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fdekt_rewrite.snippet%22%2C%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fcard_rewrite.snippet%22%5D%7D"
     }
   },
   "apps": [
@@ -336,20 +334,20 @@
       "scripts": [
         {
           "name": "取消报名 - Unenroll",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/dekt_unenroll.js",
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_unenroll.js",
           "desc": "若未在 BoxJS 中指定取消报名课程ID，脚本将读取自动记录的最后一次成功报名课程（键：bit_sc_last_signup）并对其执行取消报名；取消成功后会自动将该课程ID添加到课程黑名单（键：bit_sc_blacklist）。"
         },
         {
           "name": "签到 - Sign In",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/dekt_signin.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_signin.js"
         },
         {
           "name": "我的活动 - My Activities",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/dekt_my_activities.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_my_activities.js"
         },
         {
           "name": "监控 - Monitor",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/dekt_monitor.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_monitor.js"
         }
       ]
     },
@@ -391,7 +389,7 @@
       "scripts": [
         {
           "name": "查询余额 - Query Balance",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/card_balance.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/card_balance.js"
         }
       ]
     },
