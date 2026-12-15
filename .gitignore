@@ -43,4 +43,5 @@ dekt_gui_app/*.spec
 
 # Local capture / debug dumps
 *.chlz
+*.har
 dekt_gui_app/tests/_raw_target_*.json
