@@ -117,10 +117,10 @@ async function saveGkjl(videoId, duration) {
 async function watchVideo(video, intervalSec) {
     const { id, videoTitle, duration: minDuration, videoDuration } = video;
     const totalSec = Math.ceil(videoDuration);   // 视频实际时长（秒）
-    const targetSec = minDuration;               // 需要达到的最小时长（秒）
+    const targetSec = totalSec;                  // 需要刷完整视频时长
 
     console.log(`\n▶ 开始刷视频 [${id}] "${videoTitle}"`);
-    console.log(`  视频实际时长: ${totalSec}s | 最低要求时长: ${targetSec}s`);
+    console.log(`  视频完整时长: ${totalSec}s | 最低要求时长: ${minDuration}s`);
 
     let elapsed = 0;
     let round = 0;
@@ -162,10 +162,18 @@ async function main() {
 
     console.log(`获取到 ${videos.length} 个视频`);
 
+    // 统计已观看/未观看（wcstatus: 1=已观看, 2=未观看）
+    const watched = videos.filter(v => v.wcstatus === 1);
+    const unwatched = videos.filter(v => v.wcstatus === 2);
+    console.log(`已观看: ${watched.length} 个 | 未观看: ${unwatched.length} 个`);
+
     // 过滤指定 ID
     if (targetIds.length > 0) {
         videos = videos.filter(v => targetIds.includes(v.id));
         console.log(`过滤后: ${videos.length} 个视频 (IDs: ${targetIds.join(',')})`);
+    } else {
+        // 默认跳过已观看视频
+        videos = unwatched;
     }
 
     if (videos.length === 0) {
@@ -177,6 +185,10 @@ async function main() {
 
     // 逐个视频依次完成
     for (const video of videos) {
+        if (video.wcstatus === 1 && targetIds.length === 0) {
+            console.log(`\n⏭ 跳过已观看视频 [${video.id}] "${video.videoTitle}" (wcstatus=1)`);
+            continue;
+        }
         await watchVideo(video, intervalSec);
         // 视频之间随机等待 2~5 秒，模拟人工切换
         const gap = 2000 + Math.random() * 3000;
