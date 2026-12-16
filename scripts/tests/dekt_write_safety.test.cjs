@@ -97,14 +97,27 @@ test('standalone monitor and signup have identical write guards', () => {
   assert.equal(guards('signup', 'async function main()'), guards('monitor', 'function normalizeFilterList'));
 });
 
-test('BoxJS exposes an optional minimum score for DEKT', () => {
+test('BoxJS exposes a 0–8 minimum score slider, defaulting to no restriction', () => {
   const box = JSON.parse(fs.readFileSync(path.join(__dirname, '../../boxjs.json'), 'utf8'));
   const app = box.apps.find(app => app.id === 'bit_dekt');
   assert.ok(app.keys.includes('bit_sc_min_score'));
   const setting = app.settings.find(s => s.id === 'bit_sc_min_score');
-  assert.equal(setting.type, 'text');
-  assert.equal(setting.val, '');
+  assert.equal(setting.type, 'slider');
+  assert.deepEqual([setting.min, setting.max, setting.step, setting.val], [0, 8, 1, 0]);
+  assert.match(setting.desc, /0\s*表示不限制/);
   assert.match(setting.name, /最低分值/);
+});
+
+test('slider endpoints allow every score at 0 and include exactly 8 at the maximum', async () => {
+  for (const min of [0, '0', 8, '8']) {
+    const store = { ...prefs([]), bit_sc_min_score: min };
+    const activities = [0, '7.99', '8', 9].map((score, i) => ({ id: 41 + i, score, sign_start_time: NOW + 30000 }));
+    const expected = Number(min) === 0 ? [41, 42, 43, 44] : [43, 44];
+    await run('monitor', store, { list: stage => stage === 1 ? activities : [] });
+    assert.deepEqual(JSON.parse(store.bit_sc_signup_list).map(item => item.id), expected);
+    const { posts } = await run('signup', store);
+    assert.deepEqual(posts.map(post => post.id), expected);
+  }
 });
 
 test('minimum score filters new and previously seen upcoming activities without permanently blocking IDs', async () => {
@@ -249,7 +262,7 @@ test('missing list scores use the existing 24-hour retry limit without fetching 
 
 test('invalid minimum score warns and preserves tasks instead of silently disabling the filter', async () => {
   for (const name of ['signup', 'monitor']) {
-    for (const min of ['-1', '4分', 'Infinity']) {
+    for (const min of ['-1', '4分', 'Infinity', '8.1', 9]) {
       const store = { ...prefs(), bit_sc_min_score: min, bit_sc_debug: 'true' };
       const { posts, notices } = await run(name, store, { detail: id => reply({ id, score: '5' }) });
       assert.deepEqual(posts, []);

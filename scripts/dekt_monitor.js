@@ -147,7 +147,7 @@ async function checkCourses() {
     const policy = signupPolicy();
     const minScore = readMinScore();
     if (minScore === null) {
-        $.msg("自动报名最低分值有误", "", "请在 BoxJS 填写非负数字，或留空关闭筛选。本轮已暂停，待报名列表保持不变。");
+        $.msg("自动报名最低分值有误", "", "请在 BoxJS 用滑块选择 0～8 分，0 表示不限制。本轮已暂停，待报名列表保持不变。");
         return;
     }
     const originalQueue = readSignupQueue();
@@ -1485,7 +1485,8 @@ function parseActivityScore(value) {
 function readMinScore() {
     const raw = $.getdata(CONFIG.minScoreKey);
     if (raw == null || (typeof raw === "string" && !raw.trim())) return 0;
-    return parseActivityScore(raw);
+    const min = parseActivityScore(raw);
+    return min !== null && min <= 8 ? min : null;
 }
 
 // 状态预检后、POST 前同步复查；已删除、改期、重复 ID、切换账号或黑名单变化一律停。
