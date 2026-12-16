@@ -40,6 +40,26 @@
 
 前缀: `card_`
 
+#### 校园卡 SSO（QX 手动入口）
+
+`scripts/card_sso.js` 让你从 QX 打开学校的校园卡认证入口。认证和查询都在浏览器内完成；**它不向 QX 导入登录态，不替换余额监控或 Gist**。不需要 Python、BoxJS、凭据、HTTPS 解密或重写。
+
+1. 若已启用旧的校园卡抓取/同步规则，先停用这些规则，并确保校园卡和统一认证域名不经过 HTTPS 解密。仅使用这个脚本时不要导入整套重写。
+2. 把 `scripts/card_sso.js` 放到 Quantumult X 的 `Scripts` 目录，在已有 `[task_local]` 段添加这一行（没有该段才新建）：
+
+```ini
+event-interaction card_sso.js, tag=校园卡 SSO
+```
+
+3. 启动 QX 隧道，在 UIAction 菜单中选「校园卡 SSO」。轻点系统通知，或在浏览器手动打开任务结果里的[校园卡入口](https://dkykt.info.bit.edu.cn/home/openHomePageByCas)。若要求登录，在学校官方页面完成验证，不向脚本提供密码或回跳链接。
+4. 以浏览器显示的校园卡首页、余额和流水为准。若学校要求在指定应用内使用，回到官方应用；若取消登录、验证过期或页面打不开，不会触发自动重试。
+
+入口先到校园卡，再由学校发起 CAS。已观察到的正常回跳来自已有 SSO 会话；普通浏览器首次登录、iOS 通知点击行为和业务查询仍需真机验证。未发现官方支持的浏览器会话交回 QX 的接口，因此脚本只提示打开，不报告登录成功。**原有脚本独立运行，浏览器登录不会修复已有任务的凭据过期。**
+
+离线测试：`node --test scripts/tests/card_sso.test.cjs`。只模拟手动动作，不发网络请求。参考：[QX 手动任务](https://github.com/crossutility/Quantumult-X/blob/master/sample-fetch-opts-policy.js#L23-L53)、[CAS 服务登录](https://apereo.github.io/cas/development/protocol/CAS-Protocol-Specification.html)。
+
+#### 既有校园卡脚本
+
 *   **`card_cookie.js` (获取 Cookie)**
     *   **功能**: 监听校园卡查询页面的请求，获取 Session ID 和 OpenID。
     *   **使用**: 进入"北理工校园卡"微信公众号 -> 账单查询，触发重写。

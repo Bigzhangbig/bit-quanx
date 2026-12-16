@@ -7,6 +7,7 @@ on:
       - "dekt_backend/**"
       - "dekt_gui_app/**"
       - "scripts/dekt_*.js"
+      - "scripts/card_sso.js"
       - "scripts/tests/**"
       - ".github/workflows/ci-python.yml"
 
@@ -51,6 +52,9 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           PYTHONPATH=. pytest -q dekt_gui_app/tests
+
+      - name: Test manual campus card SSO handoff offline
+        run: node --test scripts/tests/card_sso.test.cjs
 
       - name: Run offline DEKT contract tests
         run: |
