@@ -256,17 +256,17 @@ async function handleQuery() {
 
   const [, query] = $.path.split('/query')
   if (/^\/boxdata/.test(query)) {
-    $.json = getBoxData()
+    $.json = getBoxData({ exporting: true })
   } else if (/^\/baks/.test(query)) {
     const [, backupId] = query.split('/baks/')
-    $.json = $.getjson(backupId)
+    $.json = isCardKey(backupId) ? null : filterCardData($.getjson(backupId))
   } else if (/^\/versions$/.test(query)) {
     await getVersions(true)
   } else if (/^\/data/.test(query)) {
     const [, dataKey] = query.split('/data/')
     $.json = {
       key: dataKey,
-      val: $.getdata(dataKey)
+      val: isCardKey(dataKey) ? null : filterCardData($.getdata(dataKey))
     }
   }
 }
@@ -309,13 +309,43 @@ async function handleOptions() {}
  * ===================================
  */
 
-function getBoxData() {
+// 旧订阅、旧会话或备份中可能还存有校园卡字段。只过滤导出副本，不删除本地数据。
+function isCardKey(key, exporting = true) {
+  // 余额提醒阈值、调试开关只供本地设置页使用，也不进入备份。
+  if (!exporting && (key === 'bit_card_min_balance' || key === 'bit_card_debug')) return false
+  return typeof key === 'string' && /^@?bit_card_/.test(key)
+}
+
+function filterCardData(data, exporting = true) {
+  const hidden = key => isCardKey(key, exporting)
+  function clean(value) {
+    // /query/data/ 和旧会话中可能还有 JSON 字符串形式的整份备份。
+    if (typeof value === 'string' && value.includes('bit_card_') && /^\s*[[{]/.test(value)) {
+      try { return JSON.stringify(clean(JSON.parse(value))) } catch { return null }
+    }
+    if (Array.isArray(value)) {
+      return value.filter(item => !hidden(item) &&
+        !(item && (hidden(item.key) || hidden(item.id)))).map(clean)
+    }
+    if (!value || typeof value !== 'object') return value
+    if (hidden(value.key) || hidden(value.id)) return null
+    const result = Object.create(null)
+    for (const [key, item] of Object.entries(value)) {
+      if (!hidden(key)) result[key] = clean(item)
+    }
+    return result
+  }
+  return clean(data)
+}
+
+function getBoxData({ exporting = false } = {}) {
   const datas = {}
 
   const extraDatas =
     $.getdata(`${$.KEY_usercfgs.replace('#', '@')}.gist_cache_key`) || []
 
   extraDatas.forEach((key) => {
+    if (isCardKey(key, exporting)) return
     datas[key] = $.getdata(key)
   })
 
@@ -329,14 +359,14 @@ function getBoxData() {
 
   // 把 `内置应用`和`订阅应用` 里需要持久化属性放到`datas`
   sysapps.forEach((app) => {
-    const newDatas = getAppDatas(app)
+    const newDatas = getAppDatas(app, exporting)
     Object.assign(datas, newDatas)
   })
   usercfgs.appsubs.forEach((sub) => {
     const subcache = appSubCaches[sub.url]
     if (subcache && subcache.apps && Array.isArray(subcache.apps)) {
       subcache.apps.forEach((app) => {
-        const newDatas = getAppDatas(app)
+        const newDatas = getAppDatas(app, exporting)
         Object.assign(datas, newDatas)
       })
     }
@@ -353,7 +383,7 @@ function getBoxData() {
     globalbaks
   }
 
-  return box
+  return filterCardData(box, exporting)
 }
 
 /**
@@ -655,11 +685,12 @@ function getCurSessions() {
  * ===================================
  */
 
-function getAppDatas(app) {
+function getAppDatas(app, exporting) {
   const datas = {}
   const nulls = [null, undefined, 'null', 'undefined']
   if (app.keys && Array.isArray(app.keys)) {
     app.keys.forEach((key) => {
+      if (isCardKey(key, exporting)) return
       const val = $.getdata(key)
       datas[key] = nulls.includes(val) ? null : val
     })
@@ -667,6 +698,7 @@ function getAppDatas(app) {
   if (app.settings && Array.isArray(app.settings)) {
     app.settings.forEach((setting) => {
       const key = setting.id
+      if (isCardKey(key, exporting)) return
       const dataval = $.getdata(key)
       datas[key] = nulls.includes(dataval) ? null : dataval
 
@@ -835,7 +867,7 @@ async function apiRevertGlobalBak() {
 
 async function apiSaveGlobalBak() {
   const backups = $.getjson($.KEY_backups, [])
-  const boxdata = getBoxData()
+  const boxdata = getBoxData({ exporting: true })
   const backup = $.toObj($request.body)
   const backupData = {}
   backupData['chavy_boxjs_userCfgs'] = boxdata.usercfgs
@@ -953,7 +985,7 @@ async function apiSaveData() {
   $.setdata(dataVal, dataKey)
   $.json = {
     key: dataKey,
-    val: $.getdata(dataKey)
+    val: isCardKey(dataKey, false) ? null : filterCardData($.getdata(dataKey), false)
   }
 }
 

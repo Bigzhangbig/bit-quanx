@@ -7,7 +7,12 @@ on:
       - "dekt_backend/**"
       - "dekt_gui_app/**"
       - "scripts/dekt_*.js"
-      - "scripts/card_sso.js"
+      - "scripts/card_*.js"
+      - "scripts/local_card_*.js"
+      - "scripts/chavy.box.js"
+      - "boxjs.json"
+      - "card_rewrite.snippet"
+      - "task.json"
       - "scripts/tests/**"
       - ".github/workflows/ci-python.yml"
 
@@ -53,8 +58,8 @@ jobs:
         run: |
           PYTHONPATH=. pytest -q dekt_gui_app/tests
 
-      - name: Test manual campus card SSO handoff offline
-        run: node --test scripts/tests/card_sso.test.cjs
+      - name: Test campus card privacy and SSO offline
+        run: node --test scripts/tests/card_*.test.cjs
 
       - name: Run offline DEKT contract tests
         run: |

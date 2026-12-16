@@ -55,15 +55,18 @@ const CONFIG = {
 })();
 
 async function getCookie() {
-    const isDebug = $.getdata(CONFIG.debugKey) === "true";
     const url = $request.url;
+    // 旧版或过宽的重写规则也不能把校园卡请求交给同步逻辑。
+    const isSocial = /^https:\/\/xsshsj\.bit\.edu\.cn(?::443)?\//i.test(url);
+    if (!isSocial && !/^https:\/\/qcbldekt\.bit\.edu\.cn(?::443)?\//i.test(url)) return;
+    const isDebug = $.getdata(CONFIG.debugKey) === "true";
     
     if (isDebug) console.log(`[${$.name}] 检测到请求: ${url}`);
     
     if (!$request.headers) return;
 
     // ========== 社会实践平台：提取 JSESSIONID ==========
-    if (url.includes('xsshsj.bit.edu.cn')) {
+    if (isSocial) {
         const cookie = $request.headers['Cookie'] || $request.headers['cookie'] || '';
         if (cookie) {
             const match = cookie.match(/JSESSIONID=([^;]+)/);
@@ -129,12 +132,20 @@ async function getCookie() {
     }
 }
 
+// 不覆盖默认或旧配置指定的校园卡文件；其他自定义文件名保持原样。
+function dektGistFilename() {
+    const filename = $.getdata(CONFIG.gistFileNameKey) || "bit_cookies.json";
+    if (filename === "bit_card_cookies.json" || filename === $.getdata("bit_card_gist_filename")) return null;
+    return filename;
+}
+
 // 仅同步 JSESSIONID 到 Gist（不更新 Token）
 async function syncToGist() {
     const jsessionId = $.getdata(CONFIG.socialJsessionidKey);
     const githubToken = $.getdata(CONFIG.githubTokenKey);
     const gistId = $.getdata(CONFIG.gistIdKey);
-    const filename = $.getdata(CONFIG.gistFileNameKey) || "bit_cookies.json";
+    const filename = dektGistFilename();
+    if (!filename) return false;
 
     if (!githubToken || !gistId) {
         log(`[社会实践] Gist 配置缺失，跳过同步`);
@@ -222,7 +233,8 @@ async function syncToGist() {
 async function getGist() {
     const githubToken = $.getdata(CONFIG.githubTokenKey);
     const gistId = $.getdata(CONFIG.gistIdKey);
-    const filename = $.getdata(CONFIG.gistFileNameKey) || "bit_cookies.json";
+    const filename = dektGistFilename();
+    if (!filename) return { ok: false, failed: true, message: "请为第二课堂和校园卡历史备份使用不同的文件名" };
 
     if (!githubToken || !gistId) {
         return { ok: false, failed: true, message: "配置缺失：请在 BoxJS 内置「Gist备份」应用配置 Token，并填写 Gist ID" };
@@ -277,7 +289,8 @@ async function getGist() {
 async function updateGist(token, userId) {
     const githubToken = $.getdata(CONFIG.githubTokenKey);
     const gistId = $.getdata(CONFIG.gistIdKey);
-    const filename = $.getdata(CONFIG.gistFileNameKey) || "bit_cookies.json";
+    const filename = dektGistFilename();
+    if (!filename) return false;
 
     if (!githubToken || !gistId) {
         console.log(`[${$.name}] 未配置 GitHub Token 或 Gist ID，跳过 Gist 同步`);

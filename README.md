@@ -38,11 +38,13 @@
 
 ### 2. 校园卡 (Campus Card)
 
-前缀: `card_`
+**本版不向 Gist 上传校园卡凭据、请求头、学工号、余额或流水。** 第二课堂和社会实践仍可同步。旧的校园卡上传队列不会被读取或补发，已有的本地数据和 Gist 文件不会被删除。
+
+**从旧版升级**：请先停用原来的校园卡远程重写和同步任务（包括指向 `main` 的旧脚本），再更新本版 `boxjs.json` 订阅。更新分支不会自动替换设备里的旧脚本。只用浏览器 SSO 时，不需要校园卡重写。若使用本仓库的 BoxJS 实现，请同时更新 `scripts/chavy.box.js`；其他版本或第三方全量备份可能包含旧凭据，请勿把旧的会话、缓存或全量备份上传到 Gist。
 
 #### 校园卡 SSO（QX 手动入口）
 
-`scripts/card_sso.js` 让你从 QX 打开学校的校园卡认证入口。认证和查询都在浏览器内完成；**它不向 QX 导入登录态，不替换余额监控或 Gist**。不需要 Python、BoxJS、凭据、HTTPS 解密或重写。
+`scripts/card_sso.js` 让你从 QX 打开学校的校园卡认证入口。认证和查询都在浏览器内完成；**登录态留在浏览器，不会传给 QX 或 Gist**。不需要 Python、BoxJS、凭据、HTTPS 解密或重写。
 
 1. 若已启用旧的校园卡抓取/同步规则，先停用这些规则，并确保校园卡和统一认证域名不经过 HTTPS 解密。仅使用这个脚本时不要导入整套重写。
 2. 把 `scripts/card_sso.js` 放到 Quantumult X 的 `Scripts` 目录，在已有 `[task_local]` 段添加这一行（没有该段才新建）：
@@ -56,21 +58,20 @@ event-interaction card_sso.js, tag=校园卡 SSO, enabled=true
 
 入口先到校园卡，再由学校发起 CAS。已观察到的正常回跳来自已有 SSO 会话；普通浏览器首次登录、iOS 弹窗与通知点击行为和业务查询仍需真机验证。未发现官方支持的浏览器会话交回 QX 的接口，因此脚本只提示打开，不报告登录成功。**原有脚本独立运行，浏览器登录不会修复已有任务的凭据过期。**
 
-离线测试：`node --test scripts/tests/card_sso.test.cjs`。只模拟手动动作，不发网络请求。参考：[QX 手动任务](https://github.com/crossutility/Quantumult-X/blob/master/sample-fetch-opts-policy.js#L23-L53)、[CAS 服务登录](https://apereo.github.io/cas/development/protocol/CAS-Protocol-Specification.html)。
+离线测试：`node --test scripts/tests/card_*.test.cjs`。使用模拟请求、偏好和文件，不访问真实账号。参考：[QX 手动任务](https://github.com/crossutility/Quantumult-X/blob/master/sample-fetch-opts-policy.js#L23-L53)、[CAS 服务登录](https://apereo.github.io/cas/development/protocol/CAS-Protocol-Specification.html)。
 
 #### 既有校园卡脚本
 
 *   **`card_cookie.js` (获取 Cookie)**
-    *   **功能**: 监听校园卡查询页面的请求，获取 Session ID 和 OpenID。
-    *   **使用**: 进入"北理工校园卡"微信公众号 -> 账单查询，触发重写。
-    *   **特性**: 从 URL/Cookie/Referer/Location/响应体多信源提取凭证。
+    *   **功能**: 仅将余额查询需要的 JSESSIONID 和 OpenID 保存到本机 QX，不联网、不排队。
+    *   **可选**: 需要本地余额监控时，用本版 `scripts/card_cookie.js` 覆盖 QX 的 `Scripts` 目录内的同名文件，并使用本版 `card_rewrite.snippet`。BoxJS 一键安装只添加第二课堂和社会实践重写。
 
 *   **`card_balance.js` (余额监控)**
     *   **功能**: 定时查询校园卡余额，低于设定值时发送通知。
-    *   **特性**: 支持 Gist 兜底读取凭证。
+    *   **特性**: 本地凭据缺失时仍可只读已有 Gist 备份，不写回。历史凭据可能过期。
 
 *   **`card_query_trade.py` (交易查询)**
-    *   **功能**: Python 脚本，用于查询校园卡交易流水并导出为 CSV/Excel。
+    *   **功能**: 只读已有 Gist 凭据，失败时回退到环境变量；流水导出为本地 CSV/Excel。
     *   **使用**: `python card_query_trade.py -d 60 -o output.xlsx`
 
 ### 3. 本地调试工具 (Node.js)
@@ -88,9 +89,9 @@ event-interaction card_sso.js, tag=校园卡 SSO, enabled=true
     *   用法: `node scripts/local_dekt_signin_loop.js [--interval=60] [--max-loops=20]`
 *   **`local_sync_gist.js`**: 从 Gist 同步配置到本地 `.env`。
     *   用法: `node scripts/local_sync_gist.js`
-*   **`local_card_probe.js`**: 校园卡凭证探测工具，通过学工号获取 openid/JSESSIONID。
+*   **`local_card_probe.js`**: 校园卡探测结果仅在本机保存，即使配置了 Gist 也不上传。
     *   用法: 配置 `.env` 中的 `bit_card_idserial`，运行 `node scripts/local_card_probe.js`
-*   **`local_card_gist_check.js`**: 校园卡 Gist 校验工具，拉取并展示已存储的凭证。
+*   **`local_card_gist_check.js`**: 只读检查历史校园卡 Gist 备份，不会更新备份。
     *   用法: `node scripts/local_card_gist_check.js`
 
 ## 使用说明

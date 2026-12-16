@@ -1,11 +1,9 @@
 /*
  * 脚本名称：本地工具-校园卡凭证探测 (精简稳定版)
  * 功能：通过学工号触发跳转链，遍历所有重定向与最终页面，提取 openid / JSESSIONID / 余额。
+ * 结果仅保存在本机，不向外部备份服务同步。
  * 用法：.env 中配置：
  *   bit_card_idserial=学工号
- *   (可选) bit_sc_gist_id=GistID
- *   (可选) bit_sc_github_token=GitHubToken(仅gist权限)
- *   (可选) bit_card_gist_filename=bit_card_cookies.json
  *   (可选) bit_card_probe_ua=自定义UA
  * 运行：node local_card_probe.js
  */
@@ -159,9 +157,6 @@ async function main() {
   let idserial = env.bit_card_idserial;
   let openid = env.bit_card_openid;
   let jsessionid = env.bit_card_jsessionid;
-  const gistId = env.bit_sc_gist_id;
-  const gistToken = env.bit_sc_github_token;
-  const gistFilename = env.bit_card_gist_filename || 'bit_card_cookies.json';
   const customUA = env.bit_card_probe_ua;
 
   if (!idserial) {
@@ -235,55 +230,8 @@ async function main() {
     }
   }
 
-  if (gistId) {
-    console.log('[Probe] 同步 Gist');
-    try {
-      await updateGist(gistId, gistFilename, gistToken, {
-        jsessionid: jsessionid || '',
-        openid: openid || '',
-        idserial: idserial || '',
-        last_balance: env.bit_card_last_balance || null,
-        updated_at: new Date().toISOString()
-      });
-      console.log('[Probe] ✅ Gist 同步完成');
-    } catch (e) {
-      console.error('❌ Gist 同步失败：', e.message || e);
-    }
-  } else {
-    console.log('[Probe] 跳过 Gist 同步（未配置）');
-  }
-
   saveEnv(env);
   console.log('[Probe] ✅ 探测结束');
-}
-
-function updateGist(gistId, filename, token, contentObj) {
-  return new Promise((resolve, reject) => {
-    const payload = JSON.stringify({ files: { [filename]: { content: JSON.stringify(contentObj, null, 2) } } });
-    const options = {
-      hostname: 'api.github.com',
-      path: `/gists/${gistId}`,
-      method: 'PATCH',
-      headers: {
-        'User-Agent': 'Local-Card-Probe',
-        'Accept': 'application/vnd.github.v3+json',
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(payload),
-        ...(token ? { 'Authorization': `token ${token}` } : {})
-      }
-    };
-    const req = https.request(options, res => {
-      let data = '';
-      res.on('data', c => data += c);
-      res.on('end', () => {
-        if (res.statusCode >= 200 && res.statusCode < 300) return resolve();
-        reject(new Error(`Gist 更新失败: ${res.statusCode} ${res.statusMessage} ${data}`));
-      });
-    });
-    req.on('error', reject);
-    req.write(payload);
-    req.end();
-  });
 }
 
 main().catch(e => {

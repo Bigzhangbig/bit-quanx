@@ -97,7 +97,7 @@ function fetchGist(gistId, filename, token) {
     console.log(`- updated_at: ${time}`);
 
     if (!jsid || !oid) {
-      console.log('⚠️ 提示：当前 Gist 信息不完整（可能尚未抓到全部字段）。建议再走一次校园卡入口。');
+      console.log('⚠️ 提示：历史备份不完整。校园卡已取消上传，请使用本地凭据。');
     }
   } catch (e) {
     console.error('❌ 读取失败：', e.message || e);

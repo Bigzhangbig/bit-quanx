@@ -6,9 +6,9 @@
   "repo": "https://github.com/Bigzhangbig/bit-dekt-quanx",
   "onInstall": {
     "title": "安装重写规则 - Install Rewrite Rules",
-    "message": "是否自动安装仓库内的 Quantumult X 重写配置？（当前脚本仅支持 Quantumult X）",
+    "message": "仅安装第二课堂与社会实践重写，不安装校园卡重写。",
     "install": {
-      "QuanX": "quantumult-x:///add-resource?remote-resource=%7B%22rewrite_remote%22%3A%5B%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fdekt_rewrite.snippet%22%2C%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fcard_rewrite.snippet%22%5D%7D"
+      "QuanX": "quantumult-x:///add-resource?remote-resource=%7B%22rewrite_remote%22%3A%5B%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fdekt_rewrite.snippet%22%5D%7D"
     }
   },
   "apps": [
@@ -398,8 +398,8 @@
         "bit_card_debug"
       ],
       "descs_html": [
-        "请先在 Quantumult X 中添加重写规则获取 Cookie。",
-        "脚本会自动抓取校园卡流水查询所需的凭证并同步到 Gist。",
+        "余额监控可选：请使用本版的本地重写，并停用旧版校园卡重写及同步任务。",
+        "校园卡凭据仅供本机使用，不上传 Gist。余额监控缺少凭据时仍可只读历史备份。",
         "新增：余额监控功能，低于设定值时发送通知。"
       ],
       "settings": [
@@ -433,17 +433,14 @@
     },
     {
       "id": "bit_common",
-      "name": "通用设置 - Gist & Cookies",
-      "desc": "存放 Gist 与 Cookie 相关配置",
+      "name": "通用设置 - 第二课堂与社会实践 Gist",
+      "desc": "仅第二课堂和社会实践同步到 Gist，不含校园卡。",
       "descs_html": [
         "GitHub Token 统一复用 BoxJS 内置「Gist备份」应用的 Personal access tokens（@gist.token），请前往该应用填写（需勾选 gist 权限）。"
       ],
       "keys": [
         "bit_sc_gist_id",
         "bit_sc_gist_filename",
-        "bit_card_gist_filename",
-        "bit_card_jsessionid",
-        "bit_card_openid",
         "bit_sc_user_id",
         "bit_sc_token"
       ],
@@ -453,7 +450,7 @@
           "name": "Gist ID",
           "val": "",
           "type": "text",
-          "desc": "用于存储 Cookie 的 Gist ID（Token 请在 BoxJS 内置「Gist备份」应用中配置）"
+          "desc": "用于第二课堂和社会实践的 Gist ID（Token 请在 BoxJS 内置「Gist备份」应用中配置）"
         },
         {
           "id": "bit_sc_gist_filename",
@@ -461,29 +458,6 @@
           "val": "bit_cookies.json",
           "type": "text",
           "desc": "Gist 中存储第二课堂 Cookie 的文件名"
-        },
-        {
-          "id": "bit_card_gist_filename",
-          "name": "校园卡 Gist 文件名",
-          "val": "bit_card_cookies.json",
-          "type": "text",
-          "desc": "Gist 中存储校园卡 Cookie 的文件名"
-        },
-        {
-          "id": "bit_card_jsessionid",
-          "name": "JSESSIONID (自动获取)",
-          "val": "",
-          "type": "text",
-          "desc": "校园卡 JSESSIONID (自动获取)",
-          "disabled": true
-        },
-        {
-          "id": "bit_card_openid",
-          "name": "OpenID (自动获取)",
-          "val": "",
-          "type": "text",
-          "desc": "校园卡 OpenID (自动获取)",
-          "disabled": true
         },
         {
           "id": "bit_sc_user_id",
