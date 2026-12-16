@@ -86,10 +86,11 @@ async function runCheckCourses({ store = {}, httpGet, nowMs = FIXED_NOW, config 
       ? async (id, ...rest) => autoSignupImpl(id, signedUp, ...rest)
       : async (id) => { signedUp.push(id); return { success: true, message: '报名成功' }; },
     getDurationIfTime: () => null,
-    addToBlacklist: (id) => { blacklistAdded.push(id); return ''; },
     finishOnce() {},
     httpGet: httpGet || (async () => ({ code: 200, data: { total: 0, items: [] } })),
   };
+  const persistId = vm.runInNewContext('(' + monitor.slice(monitor.indexOf('function addToBlacklist'), monitor.indexOf('// --- Env Polyfill ---')) + ')', scope);
+  scope.addToBlacklist = id => { blacklistAdded.push(id); return persistId(id); };
   const fnStart = monitor.indexOf('function readSignupQueue');
   const fnEnd = monitor.indexOf('function parseDurationMinutes', fnStart);
   const mainStart = monitor.indexOf('async function checkCourses');
@@ -1800,6 +1801,13 @@ test('S1 direct path: confirmed already-enrolled clears own hold and advances wa
     autoSignupImpl: async () => ({ success: false, skipped: true, alreadyEnrolled: true, message: '已报名' }),
   });
   assert.deepEqual(result.signedUp, []);
+  assert.equal(result.store.bit_sc_blacklist, '9804');
+  const next = await runCheckCourses({
+    store: result.store,
+    httpGet: listThenDetailHttp({ ongoing: [row], detail: row }),
+  });
+  assert.equal(next.logs.some(line => line.includes('尝试自动报名')), false);
+  assert.deepEqual(next.signedUp, []);
   assert.equal(result.store[holdKey], '', 'own hold cleared after confirmed enrollment');
   assert.equal(JSON.parse(result.store.bit_sc_cache)['1'][2], 9804, 'already-enrolled is terminal and advances water');
 });
@@ -1977,6 +1985,7 @@ function loadMonitorSignupChain({ store, notices, posts, isApply }) {
     getDurationByIdIfTime: async () => null,
     addToBlacklist: () => '',
   };
+  vm.runInNewContext(monitor.slice(monitor.indexOf('function addToBlacklist'), monitor.indexOf('// --- Env Polyfill ---')), scope);
   const guards = monitor.slice(monitor.indexOf('function readSignupQueue'), monitor.indexOf('function normalizeFilterList'));
   vm.runInNewContext(guards, scope);
   const region = monitor.slice(monitor.indexOf('function stripHtmlToText'), monitor.indexOf('function parseDurationMinutes'));
@@ -2020,6 +2029,7 @@ test('S1 checkSignupList: confirmed already-enrolled clears own hold and removes
   await checkSignupList('fixture', {}, '123');
   assert.equal(posts.length, 0);
   assert.deepEqual(JSON.parse(store.bit_sc_signup_list), [], 'already-enrolled row removed');
+  assert.equal(store.bit_sc_blacklist, '7101');
   assert.equal(store.bit_sc_apply_hold_123_7101, '', 'own hold cleared after confirmed enrollment');
 });
 

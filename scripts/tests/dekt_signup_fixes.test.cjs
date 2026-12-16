@@ -64,6 +64,7 @@ function loadSignup(scope) {
     'shouldSkipBlacklistedSignup, getPersonalEnrollment, autoSignup, httpRequestWithRetry, waitAndLog,' +
     'CONFIG: typeof CONFIG === "object" && CONFIG ? CONFIG : null' +
     '};';
+  vm.runInNewContext(signup.slice(signup.indexOf('function addToBlacklist')), scope);
   vm.runInNewContext(code, scope);
   return scope.__exports;
 }
@@ -1349,6 +1350,7 @@ test('scenario S-A: any existing hold blocks repost, already-enrolled clears hol
       async (id) => ({ code: 200, data: { course_id: id, is_apply: true } }));
     assert.deepEqual(calls.post, []);
     assert.deepEqual(JSON.parse(store.bit_sc_signup_list), [], 'already-enrolled row removed');
+    assert.equal(store.bit_sc_blacklist, '995');
     assert.equal(store['bit_sc_apply_hold_123_995'], '', 'already-enrolled clears own hold');
   }
 });

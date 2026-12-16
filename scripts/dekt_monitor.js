@@ -913,6 +913,8 @@ function normalizeAuthToken(token) {
                                         } else if (!tokenAbortCourse && !budgetAbortCourse) {
                                             signupResultMsg = `\n${signupRes.skipped ? "⚠️ 未发起报名" : (signupRes.businessRejected ? "❌ 报名被拒绝" : "❌ 自动报名失败")}: ${signupRes.message}`;
                                             if (signupRes.alreadyEnrolled) {
+                                                addToBlacklist(course.id);
+                                                if (!blacklist.includes(idKey)) blacklist.push(idKey);
                                                 // S1：确证已报名后清除本账号该课程占位锁（token/账号复核，失败不影响主流程）
                                                 try {
                                                     if (userId && $.getdata(CONFIG.tokenKey) === token) $.setdata("", "bit_sc_apply_hold_" + userId + "_" + course.id);
@@ -1372,6 +1374,7 @@ async function checkSignupList(token, headers, userId, expectedVersions) {
                 finishedRows.push(item); // 报名成功，移除
                 continue;
             } else if (res.alreadyEnrolled) {
+                if (ownsSignup(item, userId)) addToBlacklist(item.id);
                 forgetSignupRetry(item);
                 // 服务器确认已经报名，无需为旧队列再次提交；清除本账号该课程占位锁（token/账号复核，失败不影响主流程）
                 try {

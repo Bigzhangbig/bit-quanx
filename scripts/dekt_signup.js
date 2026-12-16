@@ -568,6 +568,7 @@ async function main() {
             forgetRetry();
             markFinished();
             clearOwnHold();
+            if (!watchdogFired()) addToBlacklist(courseId);
             log("已报名，未提交请求");
             return true;
         } else if (result.skipped) {
