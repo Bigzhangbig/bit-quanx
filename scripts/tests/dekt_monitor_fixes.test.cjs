@@ -940,6 +940,25 @@ test('checkSignupList ends a detail failure older than 24h and clears its retry 
   assert.match(notices.join('\n'), /本次未提交报名/);
 });
 
+test('checkSignupList removes a queued course whose category was blacklisted after enqueue', async () => {
+  const queued = [{ user_id: '123', id: 7110, title: '健康活动', time: '2020-01-01 00:00:00' }];
+  const store = {
+    bit_sc_token: 'fixture',
+    bit_sc_signup_list: JSON.stringify(queued),
+    bit_sc_blacklist: '',
+    bit_sc_auto_blacklist_categories: '6',
+  };
+  const signed = [];
+  const checkSignupList = loadDueSignupChecker({
+    store, notices: [],
+    httpGet: async () => ({ code: 200, data: { id: 7110, title: '健康活动', approval_status: 1, transcript_index_id: 6 } }),
+    autoSignup: async (id) => { signed.push(id); return { success: true, message: 'ok' }; },
+  });
+  await checkSignupList('fixture', {}, '123');
+  assert.deepEqual(signed, []);
+  assert.deepEqual(JSON.parse(store.bit_sc_signup_list), []);
+});
+
 test('checkSignupList clears retry state when the due signup succeeds', async () => {
   const key = '123:7109:2020-01-01 00:00:00';
   const store = {

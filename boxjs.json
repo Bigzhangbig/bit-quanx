@@ -20,6 +20,7 @@
         "bit_sc_unverified",
         "bit_sc_signup_retry",
         "bit_sc_unenroll_course_id",
+        "bit_sc_cancel_fallback_spent",
         "bit_sc_blacklist",
         "bit_sc_blacklist_keywords",
         "bit_sc_blacklist_body_keywords",
@@ -42,7 +43,15 @@
           "name": "取消报名课程ID",
           "val": "",
           "type": "text",
-          "desc": "输入要取消报名的课程ID（数字），手动填写优先；留空则仅当最后成功报名记录带有与当前账号匹配的 user_id 时才回退使用该记录"
+          "desc": "输入要取消报名的课程ID（数字），手动填写优先。留空时只回退还没用过的、且属于当前账号的最后成功报名记录。成功取消后再空白运行，不会改取消另一门课。"
+        },
+        {
+          "id": "bit_sc_cancel_fallback_spent",
+          "name": "已用过的取消回退(自动)",
+          "val": "",
+          "type": "text",
+          "desc": "成功取消后记下当时的最后报名记录，避免再次空白运行改取消另一门课。一般不用手动修改。",
+          "disabled": true
         },
         {
           "id": "bit_sc_last_signup",
@@ -325,7 +334,7 @@
             { "key": "5", "label": "文化互鉴" },
             { "key": "6", "label": "健康生活" }
           ],
-          "desc": "选择不自动报名/捡漏的栏目 ID（可多选）。"
+          "desc": "选择不自动报名/捡漏的栏目 ID（可多选）。已经在待报名列表里的课程，到点也会按这个黑名单再查一次。"
         },
         {
           "id": "bit_sc_runtime_sign_ids",

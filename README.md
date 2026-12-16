@@ -78,7 +78,7 @@
 * `GET /api/user/info`：仅需 `Authorization: Bearer <token>`，可从返回的 `data.id` 获取当前 `user_id`。
 * `POST /api/course/apply`（报名）：不强制要求 `user_id`。
 * `POST /api/course/cancelApply`（取消报名）：HAR 实测请求体仅 `{ "course_id": <int> }` 即可成功返回 `{ "code": 200, "message": "取消成功" }`，不需要 `user_id`。
-* 回退约定：未填写取消报名课程 ID 时，仅当最后成功报名记录（`bit_sc_last_signup`）带有与当前账号一致的 `user_id` 才使用该记录回退取消；旧记录缺 `user_id` 会被拒绝，需手动填写取消 ID（`bit_sc_unenroll_course_id` / `dekt_unenroll_course_id`）。
+* 回退约定：未填写取消报名课程 ID 时，仅当最后成功报名记录（`bit_sc_last_signup`）带有与当前账号一致的 `user_id`，且这次记录还没被用过一次取消，才回退取消。成功取消后再次空白运行不会改取消另一门课。
 
 ### Copilot 提示词
 

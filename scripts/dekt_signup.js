@@ -881,6 +881,42 @@ function isCourseApproved(course) {
     return true;
 }
 
+// 已入队的课程到点也认栏目黑名单。配置坏了或详情没有栏目时不提交，只保留复查。
+function autoCategoryBlacklistSkip(detail) {
+    const raw = String($.getdata("bit_sc_auto_blacklist_categories") || "").trim();
+    if (!raw || raw === "[]") return null;
+    let items;
+    try {
+        if (raw.startsWith("[")) {
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) return "详情待核实";
+            items = parsed;
+        } else {
+            items = raw.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+        }
+    } catch (_) { return "详情待核实"; }
+    const ids = new Set();
+    const names = new Set();
+    for (const it of items) {
+        const s = String(it == null ? "" : it).trim();
+        if (!s) continue;
+        names.add(s);
+        if (/^\d+$/.test(s)) ids.add(String(parseInt(s, 10)));
+    }
+    if (!ids.size && !names.size) return null;
+    const index = detail && detail.transcript_index;
+    const catId = detail && detail.transcript_index_id != null ? detail.transcript_index_id
+        : index && index.id != null ? index.id : null;
+    const catName = detail && (detail.transcript_name || (index && index.transcript_name) || "");
+    if (catId == null && !catName) return "详情待核实";
+    const namesById = { 1: "理想信念", 2: "科学素养", 3: "社会贡献", 4: "团队协作", 5: "文化互鉴", 6: "健康生活" };
+    if (catId != null && ids.has(String(parseInt(catId, 10)))) {
+        return "栏目黑名单[" + (namesById[Number(catId)] || catId) + "]";
+    }
+    if (catName && names.has(String(catName))) return "栏目黑名单[" + catName + "]";
+    return null;
+}
+
 // 到点报名前兜底检查：ID 黑名单、详情核验（id 一致 + 审批通过）、标题/正文/地点黑名单复检。
 // 无论是否配置关键词、队列里存的标题是否命中，都必须拉详情核验审批与活动改名：
 // 队列旧标题可能已被改名，不拉详情就下结论会漏检（改成黑名单标题）或误杀（改回正常标题）。
@@ -922,6 +958,8 @@ async function shouldSkipBlacklistedSignup(courseId, title, headers) {
     if (!["string", "number"].includes(typeof detailId) || String(detailId) !== idStr) {
         return "详情无法核实：详情id不匹配";
     }
+    const categorySkip = autoCategoryBlacklistSkip(detail);
+    if (categorySkip) return categorySkip;
     if (!isCourseApproved(detail)) return "未审核活动";
     if (titles.length > 0) {
         const hit = findKeywordInFields(collectCourseTextFields(detail, "title"), titles);

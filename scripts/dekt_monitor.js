@@ -1903,6 +1903,42 @@ async function matchCourseBlacklist(course, titleKeywords, bodyKeywords, placeKe
     return null;
 }
 
+// 已入队的课程到点也认栏目黑名单。配置坏了或详情没有栏目时不提交，只保留复查。
+function autoCategoryBlacklistSkip(detail) {
+    const raw = String($.getdata("bit_sc_auto_blacklist_categories") || "").trim();
+    if (!raw || raw === "[]") return null;
+    let items;
+    try {
+        if (raw.startsWith("[")) {
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) return "详情待核实";
+            items = parsed;
+        } else {
+            items = raw.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+        }
+    } catch (_) { return "详情待核实"; }
+    const ids = new Set();
+    const names = new Set();
+    for (const it of items) {
+        const s = String(it == null ? "" : it).trim();
+        if (!s) continue;
+        names.add(s);
+        if (/^\d+$/.test(s)) ids.add(String(parseInt(s, 10)));
+    }
+    if (!ids.size && !names.size) return null;
+    const index = detail && detail.transcript_index;
+    const catId = detail && detail.transcript_index_id != null ? detail.transcript_index_id
+        : index && index.id != null ? index.id : null;
+    const catName = detail && (detail.transcript_name || (index && index.transcript_name) || "");
+    if (catId == null && !catName) return "详情待核实";
+    const namesById = { 1: "理想信念", 2: "科学素养", 3: "社会贡献", 4: "团队协作", 5: "文化互鉴", 6: "健康生活" };
+    if (catId != null && ids.has(String(parseInt(catId, 10)))) {
+        return "栏目黑名单[" + (namesById[Number(catId)] || catId) + "]";
+    }
+    if (catName && names.has(String(catName))) return "栏目黑名单[" + catName + "]";
+    return null;
+}
+
 // 到点报名前兜底检查：无条件拉详情核验审批状态，并用详情数据复检标题/正文/地点黑名单（不依赖本地标题或已配置关键词）
 // 返回 null=可报名；401 抛出由调用方走 Token 失效收尾
 async function shouldSkipBlacklistedSignup(courseId, title, headers) {
@@ -1918,6 +1954,8 @@ async function shouldSkipBlacklistedSignup(courseId, title, headers) {
     const detail = fetched.detail;
     const detailId = detail?.id ?? detail?.course_id;
     if (!["string", "number"].includes(typeof detailId) || String(detailId) !== idStr) return "详情无法核实";
+    const categorySkip = autoCategoryBlacklistSkip(detail);
+    if (categorySkip) return categorySkip;
     if (!isCourseApproved(detail)) return "未审核活动";
     // 先命中类（标题/正文/地点），后缺失类逐 scope 判断
     if (titles.length > 0) {

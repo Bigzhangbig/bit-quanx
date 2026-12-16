@@ -29,6 +29,7 @@ const DEBUG = String($.getdata('bit_sc_debug') || $.getdata('DEKT_DEBUG') || 'fa
 function debugLog(...args) { if (DEBUG) console.log(...args); }
 const KEY_COURSE_IDS = ["bit_sc_unenroll_course_id", "dekt_unenroll_course_id"];
 const KEY_LAST_SIGNUP = "bit_sc_last_signup"; // 最后成功报名课程 Key (JSON 对象)
+const KEY_CANCEL_SPENT = "bit_sc_cancel_fallback_spent"; // 已用过的最后报名回退，避免再点取消换目标
 const KEY_TOKENS = ["bit_sc_token", "dekt_token", "DEKT_TOKEN"];
 const KEY_BLACKLIST = "bit_sc_blacklist"; // 黑名单 Key
 const KEY_SIGNUP_LIST = "bit_sc_signup_list"; // 待报名列表 Key（与 dekt_monitor.js / dekt_signup.js 共用）
@@ -43,7 +44,10 @@ async function main() {
   try {
     // 仅信任取消专用偏好。通用课程 ID 也可能来自浏览或报名，不能视作取消意图。
     const target = readCancelTarget();
-    if (!target) return done("无法确定取消目标。请在当前账号明确填写一个取消报名课程 ID。");
+    if (!target) {
+      if (fallbackAlreadyUsed()) return done("没有新的取消目标。上次取消后不会自动改取消另一门课，请重新填写取消报名课程 ID。");
+      return done("无法确定取消目标。请在当前账号明确填写一个取消报名课程 ID。");
+    }
     const { courseId, courseTitle, owner } = target;
     const token = getFirstPref(KEY_TOKENS);
     const headers = normalizeHeaders(null, token);
@@ -72,7 +76,10 @@ async function main() {
       if (!target.explicitKey) return done("该活动未报名");
       const clearResult = clearExplicitKeys(target);
       if (clearResult.failed) return done("该活动未报名\n⚠️ 取消课程 ID 未清除，请手动检查 BoxJS");
-      if (clearResult.cleared) return done("该活动未报名\n已清除残留的取消课程 ID");
+      if (clearResult.cleared) {
+        markFallbackSpent();
+        return done("该活动未报名\n已清除残留的取消课程 ID");
+      }
       return done("该活动未报名");
     }
     if (getFirstPref(KEY_TOKENS) !== token || JSON.stringify(readCancelTarget()) !== JSON.stringify(target)) {
@@ -94,6 +101,7 @@ async function main() {
       // 回退路径 owner 已在开头核验；显式路径需现查当前账号，查不到则不清理列表行，只在通知里说明
       const cleanupUserId = owner || (getFirstPref(KEY_TOKENS) === token ? await fetchCurrentUserId(headers) : "");
       cleanupMsg += signupListCleanupHint(removeOwnSignupRows(courseId, cleanupUserId));
+      markFallbackSpent();
       notify("第二课堂取消报名", subTitle, `已取消报名（${result.path}）${blacklistMsg}${usingLastHint}${cleanupMsg}`);
       console.log(`[unenroll] 成功: path=${result.path} status=${result.status}`);
       return done();
@@ -127,6 +135,15 @@ function asId(value) {
   return /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? id : "";
 }
 
+function fallbackAlreadyUsed() {
+  const spent = String($.getdata(KEY_CANCEL_SPENT) || "");
+  return spent !== "" && spent === String($.getdata(KEY_LAST_SIGNUP) || "");
+}
+
+function markFallbackSpent() {
+  try { $.setdata(String($.getdata(KEY_LAST_SIGNUP) || ""), KEY_CANCEL_SPENT); } catch (_) {}
+}
+
 function readCancelTarget() {
   const keyValues = KEY_COURSE_IDS.map(key => ({ key, value: $.getdata(key) }))
     .filter(({ value }) => value != null && !(typeof value === "string" && !value.trim()));
@@ -139,6 +156,7 @@ function readCancelTarget() {
   }
 
   const record = $.getdata(KEY_LAST_SIGNUP);
+  if (fallbackAlreadyUsed()) return null;
   const last = tryParseJSON(record);
   const courseId = asId(last?.id);
   const owner = asId(last?.user_id);

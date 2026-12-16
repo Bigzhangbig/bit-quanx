@@ -563,6 +563,25 @@ test('scenario: JSON-array ID blacklist removes due task without posting', async
   assert.ok(notices.some((n) => n.includes('ID黑名单')), `ID blacklist notice: ${notices.join(' | ')}`);
 });
 
+test('queued course in a later-blacklisted category is removed without posting', async () => {
+  const clock = createVirtualClock(START_MS);
+  const store = baseStore([{ id: 922, title: '健康活动', time: '0' }]);
+  store.bit_sc_auto_blacklist_categories = '["6"]';
+  const notices = [];
+  const { httpGet, httpPost, calls } = createHttpMocks({
+    clock,
+    detail: async () => ({ code: 200, data: { id: 922, title: '健康活动', approval_status: 1, status: 1, transcript_index_id: 6 } }),
+  });
+  const ex = loadMain({ store, clock, httpGet, httpPost, notices });
+  const running = ex.main();
+  await clock.runUntilIdle();
+  await settleMain(running);
+
+  assert.deepEqual(calls.post, []);
+  assert.deepEqual(JSON.parse(store.bit_sc_signup_list), []);
+  assert.ok(notices.some((n) => n.includes('栏目黑名单') && n.includes('健康生活')), `category notice: ${notices.join(' | ')}`);
+});
+
 test('scenario: two future times +5min and +25min both post on time when budget allows', async () => {
   const clock = createVirtualClock(START_MS);
   const store = baseStore([

@@ -306,6 +306,28 @@ test('blacklist write failure (setdata false) is reported as failure, not succes
   assert.match(logs.join('\n'), /添加黑名单失败/);
 });
 
+test('second blank run does not cancel a different last signup', async () => {
+  const store = {
+    bit_sc_token: 'fixture',
+    bit_sc_unenroll_course_id: '42',
+    bit_sc_last_signup: JSON.stringify(row(99)),
+  };
+  const first = await runUnenroll(store, {
+    status(req) {
+      const id = Number(new URL(req.url).searchParams.get('course_id'));
+      return jsonReply(200, { course_id: id, is_apply: true });
+    },
+  });
+  assert.equal(first.result.ret, true);
+  assert.equal(first.posts.length, 1);
+  assert.equal(store.bit_sc_unenroll_course_id, '');
+
+  const second = await runUnenroll(store);
+  assert.equal(second.result.ret, false);
+  assert.deepEqual(second.posts, []);
+  assert.match(second.result.msg, /不会自动改取消另一门课/);
+});
+
 // --- dekt_cookie.js syncToGist Gist 读取失败守卫（U4） ---
 const COOKIE_SOURCE = fs.readFileSync(path.join(__dirname, '../dekt_cookie.js'), 'utf8');
 
