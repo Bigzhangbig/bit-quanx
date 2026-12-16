@@ -57,6 +57,7 @@ async function runCheckCourses({ store = {}, httpGet, nowMs = FIXED_NOW, config 
     tokenKey: 'bit_sc_token', cacheKey: 'bit_sc_cache', debugKey: 'bit_sc_debug',
     pickupKey: 'bit_sc_pickup_mode', notifyNoUpdateKey: 'bit_sc_notify_no_update',
     delayKey: 'bit_sc_random_delay', signupListKey: 'bit_sc_signup_list',
+    minScoreKey: 'bit_sc_min_score', lastSignupKey: 'bit_sc_last_signup',
     filterCollegeKey: 'bit_sc_filter_college', filterGradeKey: 'bit_sc_filter_grade',
     filterTypeKey: 'bit_sc_filter_type', filterAutoBlacklistCategoriesKey: 'bit_sc_auto_blacklist_categories',
     blacklistKey: 'bit_sc_blacklist', blacklistKeywordsKey: 'bit_sc_blacklist_keywords',

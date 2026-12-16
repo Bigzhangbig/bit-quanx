@@ -97,6 +97,187 @@ test('standalone monitor and signup have identical write guards', () => {
   assert.equal(guards('signup', 'async function main()'), guards('monitor', 'function normalizeFilterList'));
 });
 
+test('BoxJS exposes an optional minimum score for DEKT', () => {
+  const box = JSON.parse(fs.readFileSync(path.join(__dirname, '../../boxjs.json'), 'utf8'));
+  const app = box.apps.find(app => app.id === 'bit_dekt');
+  assert.ok(app.keys.includes('bit_sc_min_score'));
+  const setting = app.settings.find(s => s.id === 'bit_sc_min_score');
+  assert.equal(setting.type, 'text');
+  assert.equal(setting.val, '');
+  assert.match(setting.name, /最低分值/);
+});
+
+test('minimum score filters new and previously seen upcoming activities without permanently blocking IDs', async () => {
+  const store = { ...prefs([]), bit_sc_min_score: ' 4.5 ', bit_sc_cache: '{"1":41}', bit_sc_blacklist: '90' };
+  const scores = { 40: '3', 41: 0, 42: '4.50', 43: '10', 44: '4.49', 45: 5, 46: null };
+  const { posts, reads } = await run('monitor', store, {
+    list: stage => stage === 1 ? Object.keys(scores).map(key => ({
+      ...row(Number(key)), sign_start_time: NOW + 60000, score: scores[key],
+      transcript_index_type: { min_score: '1.00', max_score: '10.00' },
+    })) : [],
+    detail: id => reply({ id, score: '1' }), // 详情的分值不能覆盖列表
+  });
+  assert.deepEqual(posts, []);
+  assert.deepEqual(JSON.parse(store.bit_sc_signup_list).map(r => [r.id, r.score]), [[42, 4.5], [43, 10], [45, 5]]);
+  assert.equal(store.bit_sc_blacklist, '90');
+  assert.deepEqual(reads.filter(url => url.startsWith('/api/course/info/')),
+    ['/api/course/info/42', '/api/course/info/43', '/api/course/info/45']);
+  assert.equal(JSON.parse(store.bit_sc_cache)[1][1], 46);
+});
+
+test('minimum score gates fresh and pickup attempts using only the public list', async () => {
+  for (const pickup of [false, true]) {
+    const store = { ...prefs([]), bit_sc_min_score: '4', bit_sc_pickup_mode: String(pickup),
+      bit_sc_cache: pickup ? '{"1":50}' : '{"1":40}' };
+    const { posts, reads } = await run('monitor', store, {
+      list: stage => stage === 2 ? ['3', null, '5', '4'].map((score, i) => ({
+        id: 41 + i, score, surplus: 1, sign_start_time: NOW - 60000,
+      })) : [],
+      detail: id => reply({ id, score: '2' }),
+    });
+    assert.deepEqual(posts.map(p => p.id), [43, 44]);
+    assert.deepEqual(reads.filter(url => url.startsWith('/api/course/info/')),
+      ['/api/course/info/43', '/api/course/info/44']);
+    assert.equal(reads.filter(url => url === '/api/course/status').length, 2);
+  }
+});
+
+test('minimum score is rechecked from the saved list score by scheduled and debug signup', async () => {
+  for (const name of ['signup', 'monitor']) {
+    const other = { ...row(48), user_id: '456' };
+    const store = { ...prefs([{ ...row(42), score: '3' }, { ...row(43), score: '4.00' }, { ...row(44), score: 5 }, other]),
+      bit_sc_min_score: '4', bit_sc_debug: 'true' };
+    const { posts, reads } = await run(name, store, { detail: id => reply({ id, score: '1' }) });
+    assert.equal(reads.includes('/api/course/info/42'), false);
+    assert.deepEqual(posts.map(p => p.id), [43, 44]);
+    assert.deepEqual(JSON.parse(store.bit_sc_signup_list), [other]);
+    assert.equal(store.bit_sc_blacklist, '43,44');
+  }
+});
+
+test('a new threshold applies to previously queued activities and preserves other eligibility checks', async () => {
+  const store = prefs([]);
+  const list = stage => stage === 1 ? ['4', '6', '5'].map((score, i) => ({
+    id: 42 + i, score, sign_start_time: NOW + 30000,
+  })) : [];
+  await run('monitor', store, { list });
+  assert.deepEqual(JSON.parse(store.bit_sc_signup_list).map(item => item.score), [4, 6, 5]);
+  store.bit_sc_min_score = '5';
+  const { posts, reads } = await run('signup', store, {
+    detail: id => reply({ id, approval_status: id === 43 ? 0 : 1 }),
+  });
+  assert.deepEqual(posts.map(p => p.id), [44]);
+  assert.equal(reads.includes('/api/course/info/42'), false);
+  assert.equal(store.bit_sc_signup_list, '[]');
+  assert.equal(store.bit_sc_blacklist, '44');
+});
+
+test('minimum score never falls back to detail for missing or malformed list scores, and can be disabled', async () => {
+  for (const name of ['signup', 'monitor']) {
+    for (const score of [undefined, null, '', '5分', [5], true]) {
+      const store = { ...prefs([{ ...row(), score }]), bit_sc_min_score: '4', bit_sc_debug: 'true' };
+      const original = store.bit_sc_signup_list;
+      const { posts, reads } = await run(name, store, { detail: id => reply({ id, score: '8' }) });
+      assert.deepEqual(posts, []);
+      assert.equal(reads.includes('/api/course/info/42'), false);
+      assert.equal(store.bit_sc_signup_list, original);
+    }
+    for (const min of [' ', '0']) {
+      const store = { ...prefs(), bit_sc_min_score: min, bit_sc_debug: 'true' };
+      assert.deepEqual((await run(name, store)).posts.map(p => p.id), [42]);
+    }
+  }
+  for (const list of [upcoming, ongoing]) {
+    const store = { ...prefs([]), bit_sc_min_score: '4', bit_sc_pickup_mode: 'true' };
+    const { posts, reads } = await run('monitor', store, { list });
+    assert.deepEqual(posts, []);
+    assert.equal(reads.includes('/api/course/info/42'), false);
+    assert.equal(store.bit_sc_signup_list, '[]');
+  }
+});
+
+test('monitor refreshes missing or changed queue scores from the list before debug signup', async () => {
+  const other = { ...row(44), user_id: '456', score: 7 };
+  const store = { ...prefs([row(42), { ...row(43), score: 6 }, other]), bit_sc_min_score: '4',
+    bit_sc_cache: '{"1":50}', bit_sc_debug: 'true' };
+  const { posts, reads } = await run('monitor', store, {
+    list: stage => stage === 2 ? [{ id: 42, score: '5' }, { id: 43, score: '2' }, { id: 44, score: '1' }] : [],
+  });
+  assert.deepEqual(posts.map(p => p.id), [42]);
+  assert.equal(reads.includes('/api/course/info/43'), false);
+  assert.deepEqual(JSON.parse(store.bit_sc_signup_list), [other]);
+});
+
+test('failed score persistence cannot let debug signup use a stale higher score', async () => {
+  const store = { ...prefs([{ ...row(), score: 8 }]), bit_sc_min_score: '4', bit_sc_debug: 'true' };
+  const { posts, reads } = await run('monitor', store, {
+    list: stage => stage === 2 ? [{ id: 42, score: '2' }] : [],
+    persist: key => key !== 'bit_sc_signup_list',
+  });
+  assert.deepEqual(posts, []);
+  assert.equal(reads.includes('/api/course/info/42'), false);
+});
+
+test('scheduled signup honors queue score refreshes during a wait without accepting rescheduled tasks', async () => {
+  const future = id => row(id, NOW + 30000);
+  const store = { ...prefs([future(42), { ...future(43), score: 6 }, future(44)]), bit_sc_min_score: '4' };
+  const changed = { ...row(44, NOW + 3600000), score: 5 };
+  const { posts, reads } = await run('signup', store, {
+    wait(ms) {
+      if (ms === 30000) store.bit_sc_signup_list = JSON.stringify([
+        { ...future(42), score: 4 }, { ...future(43), score: 2 }, changed,
+      ]);
+    },
+  });
+  assert.deepEqual(posts.map(p => p.id), [42]);
+  assert.equal(reads.includes('/api/course/info/43'), false);
+  assert.deepEqual(JSON.parse(store.bit_sc_signup_list), [changed]);
+});
+
+test('missing list scores use the existing 24-hour retry limit without fetching details', async () => {
+  for (const name of ['monitor', 'signup']) {
+    const store = { ...prefs(), bit_sc_min_score: '4', bit_sc_debug: 'true',
+      bit_sc_signup_retry: JSON.stringify({ '123:42:0': { t: NOW - 86400000, r: 'score', n: 'score' } }) };
+    const { posts, reads, notices } = await run(name, store);
+    assert.deepEqual(posts, []);
+    assert.equal(reads.includes('/api/course/info/42'), false);
+    assert.equal(store.bit_sc_signup_list, '[]');
+    assert.deepEqual(JSON.parse(store.bit_sc_signup_retry), {});
+    assert.match(notices.join(' '), /超过24小时/);
+  }
+});
+
+test('invalid minimum score warns and preserves tasks instead of silently disabling the filter', async () => {
+  for (const name of ['signup', 'monitor']) {
+    for (const min of ['-1', '4分', 'Infinity']) {
+      const store = { ...prefs(), bit_sc_min_score: min, bit_sc_debug: 'true' };
+      const { posts, notices } = await run(name, store, { detail: id => reply({ id, score: '5' }) });
+      assert.deepEqual(posts, []);
+      assert.equal(store.bit_sc_signup_list, prefs().bit_sc_signup_list);
+      assert.match(notices.join(' '), /最低分值/);
+    }
+  }
+});
+
+test('raising the minimum score during a read prevents stale queue and signup writes', async () => {
+  for (const name of ['signup', 'monitor']) {
+    const store = { ...prefs(name === 'monitor' ? [] : [{ ...row(), score: 3 }]), bit_sc_min_score: '3', bit_sc_pickup_mode: 'true' };
+    const { posts } = await run(name, store, {
+      list: stage => ongoing(stage).map(r => ({ ...r, score: '3' })),
+      status() { store.bit_sc_min_score = '4'; },
+    });
+    assert.deepEqual(posts, []);
+    assert.equal(store.bit_sc_min_score, '4');
+  }
+  const store = { ...prefs([]), bit_sc_min_score: '3' };
+  await run('monitor', store, {
+    list: stage => upcoming(stage).map(r => ({ ...r, score: '3' })),
+    detail(id) { store.bit_sc_min_score = '4'; return reply({ id, score: '3' }); },
+  });
+  assert.equal(store.bit_sc_min_score, '4');
+  assert.equal(store.bit_sc_signup_list, '[]');
+});
+
 test('dedicated cancel ID wins, generic preferences never choose a target or act as a login', async () => {
   const generic = { course_id: '99', bit_sc_course_id: '99', DEKT_COURSE_ID: '99', dekt_course_id: '99' };
   for (const store of [

@@ -21,6 +21,7 @@ const CONFIG = {
     notifyNoUpdateKey: "bit_sc_notify_no_update", // 无更新通知开关
     lastSignupKey: "bit_sc_last_signup", // 最后成功报名课程 Key (存为 JSON 对象 {id,title,time,user_id})
     blacklistKey: "bit_sc_blacklist",
+    minScoreKey: "bit_sc_min_score", // 自动报名最低分值，只认活动列表的 score
     blacklistKeywordsKey: "bit_sc_blacklist_keywords", // 标题黑名单关键词
     blacklistBodyKeywordsKey: "bit_sc_blacklist_body_keywords", // 正文黑名单关键词
     blacklistPlaceKeywordsKey: "bit_sc_blacklist_place_keywords", // 地点黑名单关键词
@@ -150,7 +151,7 @@ function signupPolicy() {
     return JSON.stringify([
         CONFIG.blacklistKeywordsKey, CONFIG.blacklistBodyKeywordsKey, CONFIG.blacklistPlaceKeywordsKey,
         "bit_sc_auto_blacklist_categories", "bit_sc_filter_college", "bit_sc_filter_grade",
-        "bit_sc_filter_type", "bit_sc_pickup_mode"
+        "bit_sc_filter_type", "bit_sc_pickup_mode", CONFIG.minScoreKey
     ].map(key => $.getdata(key) || ""));
 }
 
@@ -171,6 +172,18 @@ function signupIdBlocked(id) {
         const values = JSON.parse(raw);
         return !Array.isArray(values) || values.some(v => String(v).trim() === id);
     } catch (_) { return true; }
+}
+
+// 列表 score 通常是十进制字符串。缺失或格式异常不能当作 0 分，也不从详情补分。
+function parseActivityScore(value) {
+    if (typeof value === "string" && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())) value = Number(value);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function readMinScore() {
+    const raw = $.getdata(CONFIG.minScoreKey);
+    if (raw == null || (typeof raw === "string" && !raw.trim())) return 0;
+    return parseActivityScore(raw);
 }
 
 // 状态预检后、POST 前同步复查；已删除、改期、重复 ID、切换账号或黑名单变化一律停。
@@ -257,7 +270,7 @@ function parseSignupTimeMs(value) {
 // 到点报名连续失败的共享状态。键含报名时间，改期后重新计时。两个入口必须逐字一致。
 const SIGNUP_RETRY_KEY = "bit_sc_signup_retry";
 const SIGNUP_RETRY_TTL_MS = 24 * 60 * 60 * 1000;
-const SIGNUP_RETRY_TERMINAL_REASONS = ["detail", "status", "hold", "post"];
+const SIGNUP_RETRY_TERMINAL_REASONS = ["detail", "score", "status", "hold", "post"];
 
 function signupRetryKeyFor(userId, item) {
     return String(userId) + ":" + String(item && item.id) + ":" + String(item && item.time);
@@ -391,6 +404,10 @@ async function main() {
         return;
     }
     if (!signupList.length) return;
+    if (readMinScore() === null) {
+        $.msg($.name, "自动报名最低分值有误", "请在 BoxJS 填写非负数字，或留空关闭筛选。本轮已暂停，待报名列表保持不变。");
+        return;
+    }
     if (!userId) {
         $.msg($.name, "未执行报名", "无法核实当前账号，已保留待报名任务。请确认登录状态。");
         return;
@@ -468,7 +485,12 @@ async function main() {
         }
 
         const policy = signupPolicy();
-        const skipReason = await shouldSkipBlacklistedSignup(courseId, item.title, headers);
+        const skipReason = await shouldSkipBlacklistedSignup(courseId, item.title, headers, item.score);
+        if (skipReason === "列表分值待核实") {
+            return retainOrFinish("score", () => {
+                $.msg($.name, skipReason, `课程: ${title}（${courseId}）。暂不报名，等待监控从活动列表更新分值。连续 24 小时无法核实后移出待报名列表。`, { "open-url": openUrl });
+            });
+        }
         if (skipReason === "详情待核实") {
             return retainOrFinish("detail", () => {
                 $.msg($.name, "详情待核实", `课程: ${title}（${courseId}）。${skipReason}，已保留待报名任务，未提交报名。24小时内自动复查且不重复提醒。`, { "open-url": openUrl });
@@ -579,6 +601,14 @@ async function main() {
     // 包住单个任务：401 标记本轮 Token 失效；其他单项异常只保留该任务、不中断整批
     const handleDueItem = async (item) => {
         try {
+            // 等待期间监控可能补齐或更新列表分值。仅接纳 score 的变化，改期、换人、删除仍停。
+            if (readMinScore() > 0) {
+                const latest = readSignupQueue();
+                const current = latest && latest.find(row => row && String(row.id) === String(item.id) &&
+                    JSON.stringify(row) === JSON.stringify({ ...item, score: row.score }));
+                if (!current) return "retained";
+                item = current;
+            }
             const finished = await processDueItem(item);
             if (finished && !finishedRows.includes(item)) finishedRows.push(item);
             return finished ? "finished" : "retained";
@@ -917,15 +947,20 @@ function autoCategoryBlacklistSkip(detail) {
     return null;
 }
 
-// 到点报名前兜底检查：ID 黑名单、详情核验（id 一致 + 审批通过）、标题/正文/地点黑名单复检。
-// 无论是否配置关键词、队列里存的标题是否命中，都必须拉详情核验审批与活动改名：
+// 到点先按 ID 和队列保存的列表分值过滤。通过后再拉详情核验审批和标题、正文、地点。
 // 队列旧标题可能已被改名，不拉详情就下结论会漏检（改成黑名单标题）或误杀（改回正常标题）。
 // 返回分类（与监控侧文案一致）：null=可报名；"详情待核实"=瞬时失败保留复查；
 // "详情无法核实：<原因>"=结构性终局移出；"未审核活动"/"…黑名单[…]"=命中类终局移出。
 // 判断顺序：先命中类（审批、标题/正文/地点命中），后缺失类逐 scope 判断。401 抛出走 Token 失效收尾。
-async function shouldSkipBlacklistedSignup(courseId, title, headers) {
+async function shouldSkipBlacklistedSignup(courseId, title, headers, listScore) {
     const idStr = String(courseId);
     if (signupIdBlocked(idStr)) return "ID黑名单";
+    const minScore = readMinScore();
+    if (minScore !== 0) {
+        const score = parseActivityScore(listScore);
+        if (minScore === null || score === null) return "列表分值待核实";
+        if (score < minScore) return `分值黑名单[${score} < ${minScore}]`;
+    }
     const titles = String($.getdata(CONFIG.blacklistKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
     const bodies = String($.getdata(CONFIG.blacklistBodyKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
     const places = String($.getdata(CONFIG.blacklistPlaceKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);

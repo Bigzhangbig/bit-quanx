@@ -22,6 +22,7 @@
         "bit_sc_unenroll_course_id",
         "bit_sc_cancel_fallback_spent",
         "bit_sc_blacklist",
+        "bit_sc_min_score",
         "bit_sc_blacklist_keywords",
         "bit_sc_blacklist_body_keywords",
         "bit_sc_blacklist_place_keywords",
@@ -85,6 +86,13 @@
           "desc": "输入不想报名的课程ID，用逗号分隔。取消报名成功后会自动添加到此黑名单"
         },
         {
+          "id": "bit_sc_min_score",
+          "name": "自动报名最低分值",
+          "val": "",
+          "type": "text",
+          "desc": "只看活动列表分值。填 4 时，低于 4 分的活动不报名、不捡漏、不加入待报名列表，4 分及以上仍按其他规则处理。支持小数，留空或填 0 关闭。已入队的活动到点复查，缺分时等待列表更新，连续 24 小时无法核实后移出队列。"
+        },
+        {
           "id": "bit_sc_blacklist_keywords",
           "name": "标题黑名单关键词",
           "val": "",
@@ -140,7 +148,7 @@
           "type": "textarea",
           "auto_grow": true,
           "rows": 5,
-          "desc": "自动记录的待报名课程，格式：[{\"id\":123,\"title\":\"xx\",\"time\":\"2025-..\"}]。填0或过去时间可立即报名。"
+          "desc": "自动记录待报名课程，例如 [{\"id\":123,\"title\":\"xx\",\"time\":\"2025-..\",\"user_id\":\"123456\",\"score\":4}]。score 来自活动列表，time 填 0 或过去时间可立即尝试报名。"
         },
         {
           "id": "bit_sc_filter_college",
