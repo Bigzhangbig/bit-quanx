@@ -2089,3 +2089,25 @@ test('S1b token changed mid-round: confirmed-enrolled path must not clear the pr
 });
 
 
+
+test('monitor retries status reads before and after an ambiguous submission without repeating POST', async () => {
+  const calls = [];
+  const responses = [new Error('offline'), {code: 503}, NOT_ENROLLED, null,
+    {code: 200, data: {course_id: 42, is_apply: true}}];
+  const signup = loadAutoSignupUnit({
+    async httpGet(url, headers, timeout, retries) {
+      calls.push(['GET', retries]);
+      const value = responses.shift();
+      if (value instanceof Error) throw value;
+      return value;
+    },
+    async httpPost(options, timeout, retries) {
+      calls.push(['POST', retries]);
+      throw new Error('timeout');
+    },
+  });
+  const result = await signup(42, 'fixture', {}, () => () => {});
+  assert.equal(result.success, true);
+  assert.match(result.message, /复查确认已报名/);
+  assert.deepEqual(calls, ['GET','GET','GET','POST','GET','GET'].map(method => [method, 0]));
+});

@@ -847,13 +847,26 @@ function normalizeAuthToken(token) {
                                         signupResultMsg = "\n待报名列表中的活动由报名脚本处理";
                                     } else if (isCategoryAllowedForAuto && (isPickupTarget || isFreshSignupTarget)) {
                                         const triggerLabel = isPickupTarget ? "捡漏模式" : "新发布活动";
-                                        console.log(`[Monitor][${cat.name}][ID:${course.id}] 尝试自动报名(${triggerLabel}): ${title}`);
+                                        const logResult = message => console.log(`[Monitor][${cat.name}][ID:${course.id}] ${message}`);
+                                        async function runWithSignupLog(action) {
+                                            try {
+                                                return await action();
+                                            } catch (error) {
+                                                const reason = error?.status === 401 ? "登录失效" :
+                                                    error?.budgetExhausted ? "本轮预算用尽" : "报名流程异常";
+                                                logResult(`报名流程中断：${reason}`);
+                                                throw error;
+                                            }
+                                        }
+                                        logResult(`尝试自动报名(${triggerLabel}): ${title}`);
                                         // 直报 POST 前无条件核验详情（审批/黑名单/结构/瞬时分类），401/预算上抛由页级 catch 收尾
-                                        const directCheck = await verifyDetailForDirectSignup(course);
+                                        const directCheck = await runWithSignupLog(() => verifyDetailForDirectSignup(course));
                                         if (directCheck.kind === "transient") {
+                                            logResult("跳过报名：暂时无法获取活动详情");
                                             transientUnverified = true;
                                         } else if (directCheck.kind === "structural") {
                                             directTerminal = true;
+                                            logResult("跳过报名：活动详情无法核实");
                                             noticeBuckets.structural.push(`#${course.id} 【${cat.name}】${title}\n详情无法核实，未报名`);
                                         } else if (directCheck.kind === "approval") {
                                             directTerminal = true;
@@ -863,8 +876,13 @@ function normalizeAuthToken(token) {
                                             console.log(`[Monitor][${cat.name}][ID:${course.id}] 详情${directCheck.scope}命中黑名单关键词[${directCheck.keyword}]，跳过报名: ${title}`);
                                         } else {
                                         let directHoldDiag = null;
-                                        const signupRes = await autoSignup(course.id, token, headers,
-                                            () => { directHoldDiag = {}; tryRecoverStaleSignupHold(course.id, userId, directHoldDiag); return claimSignup(course.id, userId, token, null, policy); });
+                                        const signupRes = await runWithSignupLog(() => autoSignup(course.id, token, headers,
+                                            () => { directHoldDiag = {}; tryRecoverStaleSignupHold(course.id, userId, directHoldDiag); return claimSignup(course.id, userId, token, null, policy); }));
+                                        const outcome = signupRes.success ? "自动报名成功" :
+                                            signupRes.skipped ? "跳过报名" :
+                                            signupRes.tokenExpired && !signupRes.networkError ? "报名中断" :
+                                            signupRes.businessRejected ? "报名被拒绝" : "报名结果待核实";
+                                        logResult(`${outcome}：${signupRes.message}`);
                                         if (signupRes.tokenExpired) {
                                             // 预检/POST 遇 401：本轮停止，finalize 落盘后走 Token 失效收尾
                                             isTokenExpired = true;
@@ -1078,25 +1096,39 @@ async function getPersonalEnrollment(courseId, headers) {
     if (!["string", "number"].includes(typeof courseId)) return null;
     const id = String(courseId);
     if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return null;
-    try {
-        const result = await httpGet(
-            `https://qcbldekt.bit.edu.cn/api/course/status?course_id=${id}`, headers,
-        );
-        if (Number(result?.code) === 401 || result?.message === "Unauthenticated." || result?.msg === "Unauthenticated.") {
-            const err = new Error("HTTP 401");
-            err.status = 401;
-            throw err;
+    // 状态查询统一在这里重试，关闭底层重试，避免请求次数相乘。
+    const transient = code => code === 408 || code === 429 || code >= 500 || !code;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        if (attempt > 1) {
+            const delayMs = 800 * (attempt - 1);
+            if (CONFIG._deadlineMs != null && CONFIG._deadlineMs - Date.now() <= delayMs) {
+                const error = new Error("本轮预算不足以重试");
+                error.budgetExhausted = true;
+                throw error;
+            }
+            console.log(`[Monitor][ID:${id}] 报名状态查询失败，重试第 ${attempt - 1}/2 次`);
+            if (typeof setTimeout === "function") await new Promise(resolve => setTimeout(resolve, delayMs));
         }
-        const data = result?.data;
-        if (Number(result?.code) !== 200 || !["string", "number"].includes(typeof data?.course_id) ||
-            String(data.course_id) !== id ||
-            typeof data?.is_apply !== "boolean") return null;
-        return data.is_apply;
-    } catch (e) {
-        if (e && e.status === 401) throw e;
-        if (e && e.budgetExhausted) throw e;
-        return null;
+        try {
+            const result = await httpGet(
+                `https://qcbldekt.bit.edu.cn/api/course/status?course_id=${id}`, headers, undefined, 0,
+            );
+            const code = Number(result?.code);
+            if (code === 401 || result?.message === "Unauthenticated." || result?.msg === "Unauthenticated.") {
+                const err = new Error("HTTP 401");
+                err.status = 401;
+                throw err;
+            }
+            if (code !== 200 && !transient(code)) return null;
+            const data = result?.data;
+            if (code === 200 && ["string", "number"].includes(typeof data?.course_id) &&
+                String(data.course_id) === id && typeof data.is_apply === "boolean") return data.is_apply;
+        } catch (e) {
+            if (e?.status === 401 || e?.budgetExhausted) throw e;
+            if (!transient(e?.status)) return null;
+        }
     }
+    return null;
 }
 
 // 从失败响应体提取后端 message（兼容已解析对象 / JSON 字符串 / 纯文本）
@@ -1153,6 +1185,19 @@ async function autoSignup(courseId, token, headers, beforePost) {
     if (!release) return {
         success: false, skipped: true, message: "账号、队列或安全设置变化，或上次提交待核实；未发起报名"
     };
+    async function verifySubmission(unknown) {
+        console.log(`[Monitor][ID:${courseId}] 报名回执不明确，正在复查个人报名状态`);
+        try {
+            const enrolled = await getPersonalEnrollment(courseId, headers);
+            if (enrolled === true) return { success: true, message: "复查确认已报名", release };
+            if (enrolled === false) unknown.message += "（复查时暂未显示已报名）";
+        } catch (e) {
+            if (e?.status === 401) unknown.tokenExpired = true;
+            else if (e?.budgetExhausted) unknown.budgetExhausted = true;
+            else throw e;
+        }
+        return unknown;
+    }
     try {
         const result = await httpPost(options, CONFIG.requestTimeoutMs, 0);
         const envelopeCode = Number(result?.code);
@@ -1170,7 +1215,7 @@ async function autoSignup(courseId, token, headers, beforePost) {
             return { success: false, businessRejected: true, statusCode: envelopeCode, message: `HTTP ${envelopeCode}: ${extractBackendMessage(result, "报名被拒绝")}` };
         }
         // HTTP 200 信封其余 code（5xx/408/409/429 等）：结果未知，保留占位锁
-        return { success: false, networkError: true, statusCode: Number.isInteger(envelopeCode) ? envelopeCode : undefined, message: `请求结果未知（code=${result?.code}），请核对我的活动；不会自动重发` };
+        return verifySubmission({ success: false, networkError: true, statusCode: Number.isInteger(envelopeCode) ? envelopeCode : undefined, message: `请求结果未知（code=${result?.code}），请核对我的活动；不会自动重发` });
     } catch (e) {
         if (e && e.status === 401) {
             release();
@@ -1187,7 +1232,7 @@ async function autoSignup(courseId, token, headers, beforePost) {
             return { success: false, businessRejected: true, statusCode: e.status, message: `HTTP ${e.status}: ${extractBackendMessage(e.body, "报名被拒绝")}` };
         }
         const statusPart = e && Number.isInteger(e.status) ? `（HTTP ${e.status}）` : "";
-        return { success: false, networkError: true, statusCode: e && Number.isInteger(e.status) ? e.status : undefined, message: `请求结果未知${statusPart}，请核对我的活动；不会自动重发` };
+        return verifySubmission({ success: false, networkError: true, statusCode: e && Number.isInteger(e.status) ? e.status : undefined, message: `请求结果未知${statusPart}，请核对我的活动；不会自动重发` });
     }
 }
 

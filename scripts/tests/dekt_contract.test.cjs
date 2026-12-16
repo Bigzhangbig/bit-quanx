@@ -45,7 +45,7 @@ test('unknown, mismatched, malformed, and already enrolled never send POST', asy
     const fixture = mockMonitor(response);
     const result = await fixture.autoSignup(42, 'fixture', {}, () => () => {});
     assert.equal(result.skipped, true);
-    assert.equal(fixture.readCount(), 1);
+    assert.equal(fixture.readCount(), response.data?.is_apply === true || response.code === 403 ? 1 : 3);
     assert.equal(fixture.writes.length, 0);
   }
 });
@@ -409,7 +409,7 @@ function loadMonitorScope(extraScope = {}) {
   return scope;
 }
 
-async function runMonitorCheckCourses({store = {}, ongoing = [], upcoming = [], nowMs = FIXED_NOW} = {}) {
+async function runMonitorCheckCourses({signupResult, store = {}, ongoing = [], upcoming = [], nowMs = FIXED_NOW} = {}) {
   const fullStore = {bit_sc_token: 'fixture', bit_sc_signup_list: '[]', ...store};
   const notices = [];
   const signedUp = [];
@@ -440,7 +440,7 @@ async function runMonitorCheckCourses({store = {}, ongoing = [], upcoming = [], 
     getWechatJumpLink: async () => 'weixin://',
     getUserIdFromApi: async () => '123',
     checkSignupList: async () => {},
-    autoSignup: async (id) => { signedUp.push(id); return {success: true, message: '报名成功'}; },
+    autoSignup: async (id) => { signedUp.push(id); return signupResult || {success: true, message: '报名成功'}; },
     getDurationIfTime: () => null,
     addToBlacklist: () => '',
     finishOnce() {},
@@ -516,6 +516,19 @@ test('with pickup disabled, only new courses opened within 24h auto-signup; firs
   });
   assert.deepEqual(pickup.signedUp, [2182]);
   assert.ok(pickup.logs.some(l => l.includes('尝试自动报名(捡漏模式)')));
+  assert.match(pickup.logs.join('\n'), /ID:2182.*自动报名成功/);
+  for (const [signupResult, expected] of [
+    [{skipped: true, alreadyEnrolled: true, message: '已报名'}, '跳过报名：已报名'],
+    [{businessRejected: true, message: '名额已满'}, '报名被拒绝：名额已满'],
+    [{networkError: true, message: '请求超时'}, '报名结果待核实：请求超时'],
+    [{skipped: true, message: '无法确认个人报名状态'}, '跳过报名：无法确认个人报名状态'],
+  ]) {
+    const run = await runMonitorCheckCourses({
+      store: {bit_sc_cache: '{"1": 3000}', bit_sc_pickup_mode: 'true'},
+      ongoing: [{...longRunning, surplus: 2}], signupResult,
+    });
+    assert.equal(run.logs.filter(line => line.includes('[ID:2182] ' + expected)).length, 1);
+  }
 });
 
 test('ID-blacklisted courses still advance and persist cache even without update notifications', async () => {
