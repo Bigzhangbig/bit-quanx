@@ -145,7 +145,7 @@ async function run() {
   console.log(`🔎 rounds=${rounds}, timeout=${timeout}ms`);
 
   // 先探测一次新版我的课程列表以提取 course_id，失败也继续测其它 API。
-  let cid = String(envMap.bit_sc_unenroll_course_id || envMap.dekt_course_id || '').trim();
+  let cid = String(envMap.bit_sc_unenroll_course_id || envMap.dekt_unenroll_course_id || '').trim();
   try {
     // OLD: https://qcbldekt.bit.edu.cn/api/transcript/course/signIn/list?page=1&limit=1&type=1
     const listUrl = 'https://qcbldekt.bit.edu.cn/api/course/list/my?page=1&limit=1';

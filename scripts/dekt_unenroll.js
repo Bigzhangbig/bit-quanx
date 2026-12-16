@@ -2,15 +2,15 @@
  * 脚本名称：北理工第二课堂-取消报名
  * 作者：Gemini for User
  * 描述：取消已报名的第二课堂课程。复用 BoxJS 的认证信息。
- *       若未指定取消报名课程ID，则使用最后一次成功报名的课程。
+ *       若未指定取消报名课程ID，则仅使用当前账号最后成功报名的课程。
  * 
  * 注意事项：
  * - 仅手动运行（task.enabled=false）
  * - 若后端取消报名路径不同，请调整 CANCEL_PATH
  * 
  * BoxJS 配置项：
- * - bit_sc_unenroll_course_id / dekt_course_id / DEKT_COURSE_ID：取消报名课程ID（可选，留空则使用最后成功报名的课程）
- * - bit_sc_last_signup：最后成功报名的课程对象（自动记录，格式 {id,title,time}）
+ * - bit_sc_unenroll_course_id / dekt_unenroll_course_id：取消报名课程ID（可选，留空则使用最后成功报名的课程）
+ * - bit_sc_last_signup：最后成功报名的课程对象（自动记录，格式 {id,title,time,user_id}）
  * - bit_sc_token / dekt_token：认证Token
  * 
  * [task_local]
@@ -27,10 +27,12 @@ console.log("[unenroll] 脚本启动");
 // 调试开关：BoxJS 中设置 `bit_sc_debug=true` 或环境 `DEKT_DEBUG=true` 可开启详细调试日志
 const DEBUG = String($.getdata('bit_sc_debug') || $.getdata('DEKT_DEBUG') || 'false').toLowerCase() === 'true';
 function debugLog(...args) { if (DEBUG) console.log(...args); }
-const KEY_COURSE_IDS = ["bit_sc_unenroll_course_id", "dekt_unenroll_course_id", "dekt_course_id", "DEKT_COURSE_ID"];
+const KEY_COURSE_IDS = ["bit_sc_unenroll_course_id", "dekt_unenroll_course_id"];
 const KEY_LAST_SIGNUP = "bit_sc_last_signup"; // 最后成功报名课程 Key (JSON 对象)
 const KEY_TOKENS = ["bit_sc_token", "dekt_token", "DEKT_TOKEN"];
 const KEY_BLACKLIST = "bit_sc_blacklist"; // 黑名单 Key
+const KEY_SIGNUP_LIST = "bit_sc_signup_list"; // 待报名列表 Key（与 dekt_monitor.js / dekt_signup.js 共用）
+const REQUEST_TIMEOUT_MS = 15000; // 与其他脚本一致的请求超时（毫秒）
 
 // 取消报名接口路径（仅使用抓包确认的 API）
 const CANCEL_PATH = "/api/course/cancelApply";
@@ -39,64 +41,65 @@ main();
 
 async function main() {
   try {
-    // 优先读取用户指定的课程ID（记录使用的 BoxJS 变量名），若为空则使用最后成功报名的课程ID
-    const coursePref = getFirstPrefWithKey(KEY_COURSE_IDS);
-    let courseId = coursePref.value;
-    const coursePrefKey = coursePref.key;
-    if (coursePrefKey) console.log(`[unenroll] 使用 BoxJS 变量: ${coursePrefKey}`);
-    let courseTitle = "";
-    let isUsingLastSignup = false;
-    
-    if (!courseId) {
-      // 尝试读取最后成功报名的课程对象
-      const lastStr = $.getdata(KEY_LAST_SIGNUP);
-      const parsed = tryParseJSON(lastStr) || {};
-      if (parsed && parsed.id) {
-        courseId = String(parsed.id);
-        courseTitle = parsed.title || "";
-        isUsingLastSignup = true;
-        console.log(`[unenroll] 未指定课程ID，使用最后成功报名的课程: ID=${courseId}, 标题=${courseTitle}`);
-      } else {
-        return done("未找到课程ID，请在 BoxJS 中配置「取消报名课程ID」或先完成一次报名");
-      }
-    }
-
+    // 仅信任取消专用偏好。通用课程 ID 也可能来自浏览或报名，不能视作取消意图。
+    const target = readCancelTarget();
+    if (!target) return done("无法确定取消目标。请在当前账号明确填写一个取消报名课程 ID。");
+    const { courseId, courseTitle, owner } = target;
     const token = getFirstPref(KEY_TOKENS);
-    let headers = normalizeHeaders(null, token);
+    const headers = normalizeHeaders(null, token);
+    if (!headers.Authorization) return done("请先登录第二课堂");
 
-    if (!headers.Authorization) return done("未找到第二课堂登录凭据");
-    // 强校验：取消报名必须提供课程 ID（纯数字），禁止模糊匹配或填写课程名称
-    if (courseId && !/^\d+$/.test(String(courseId).trim())) {
-      const keysHint = KEY_COURSE_IDS.join(" / ");
-      const err = `课程 ID 必须为数字，请不要使用课程名称或模糊匹配。请在 BoxJS 填写上述变量之一（例如：${keysHint}）并填入课程 ID`;
-      notify("第二课堂取消报名", `课程ID: ${courseId}`, err);
-      console.log(`[unenroll] 终止：${err}`);
-      return done(err);
-    }
-    if (!Number.isSafeInteger(Number(courseId)) || Number(courseId) < 1) {
-      return done("课程 ID 无效");
+    // 旧记录没有账号归属时，不用本次登录补认。
+    if (owner) {
+      const profile = await httpGet(HOST + "/api/user/info", headers);
+      const user = tryParseJSON(profile.body);
+      if (profile.err || !(profile.status >= 200 && profile.status < 300) ||
+          user?.code !== 200 || asId(user.data?.id) !== owner) {
+        return done(`无法确认该记录属于当前账号。请核对后明确填写取消报名课程 ID。${profile.err ? `（${profile.err}）` : ""}`);
+      }
     }
     const status = await httpGet(`${HOST}/api/course/status?course_id=${Number(courseId)}`, headers);
     const statusBody = tryParseJSON(status.body);
     const enrollment = statusBody?.data;
     if (status.err || !(status.status >= 200 && status.status < 300) ||
-        statusBody?.code !== 200 || String(enrollment?.course_id) !== String(Number(courseId)) ||
+        statusBody?.code !== 200 || asId(enrollment?.course_id) !== courseId ||
         typeof enrollment?.is_apply !== "boolean") {
-      return done("无法确认个人报名状态，未取消报名");
+      return done(`无法确认个人报名状态，未取消报名${status.err ? `（${status.err}）` : ""}`);
     }
-    if (!enrollment.is_apply) return done("该活动未报名");
+    if (!enrollment.is_apply) {
+      // 未报名时若本次目标来自显式键，可能是上次清键失败留下的残留键：顺手重试清理并说明结果，
+      // 避免残留键日后重新报名该课时再次命中。无显式键的回退路径只返回未报名。
+      if (!target.explicitKey) return done("该活动未报名");
+      const clearResult = clearExplicitKeys(target);
+      if (clearResult.failed) return done("该活动未报名\n⚠️ 取消课程 ID 未清除，请手动检查 BoxJS");
+      if (clearResult.cleared) return done("该活动未报名\n已清除残留的取消课程 ID");
+      return done("该活动未报名");
+    }
+    if (getFirstPref(KEY_TOKENS) !== token || JSON.stringify(readCancelTarget()) !== JSON.stringify(target)) {
+      return done("登录账号或取消目标已变更，未取消报名");
+    }
     const result = await tryCancel(courseId, headers);
     const subTitle = courseTitle ? `课程: ${courseTitle} (ID: ${courseId})` : `课程ID: ${courseId}`;
     if (result.ok) {
       // 取消报名成功后，自动将课程ID添加到黑名单
-      const blacklistMsg = addToBlacklist(courseId);
-      const usingLastHint = isUsingLastSignup ? "\n📌 使用最后成功报名的课程" : "";
-      notify("第二课堂取消报名", subTitle, `已取消报名（${result.path}）${blacklistMsg}${usingLastHint}`);
+      const blacklistMsg = getFirstPref(KEY_TOKENS) === token ? addToBlacklist(courseId) : "";
+      const usingLastHint = owner ? "\n📌 使用最后成功报名的课程" : "";
+      // 清理残留状态，避免重新报名后再次误命中旧的显式取消 ID / 待报名行
+      let cleanupMsg = "";
+      if (target.explicitKey) {
+        const clearResult = clearExplicitKeys(target);
+        if (clearResult.failed) cleanupMsg += "\n⚠️ 取消课程 ID 未清除，请手动检查 BoxJS";
+        else if (clearResult.cleared) cleanupMsg += "\n🧹 已清除本次使用的取消课程 ID";
+      }
+      // 回退路径 owner 已在开头核验；显式路径需现查当前账号，查不到则不清理列表行，只在通知里说明
+      const cleanupUserId = owner || (getFirstPref(KEY_TOKENS) === token ? await fetchCurrentUserId(headers) : "");
+      cleanupMsg += signupListCleanupHint(removeOwnSignupRows(courseId, cleanupUserId));
+      notify("第二课堂取消报名", subTitle, `已取消报名（${result.path}）${blacklistMsg}${usingLastHint}${cleanupMsg}`);
       console.log(`[unenroll] 成功: path=${result.path} status=${result.status}`);
       return done();
     } else {
       const parsed = tryParseJSON(result.body) || {};
-      const detail = parsed.message || parsed.msg || "";
+      const detail = parsed.message || parsed.msg || (result.err ? String(result.err) : "");
       const hint = (result.status === 401) ? "(登录失效，请重新登录)" : "";
       const msg = `取消失败：HTTP ${result.status || "未知"} ${detail} ${hint} [${result.path || "未知接口"}]`;
       notify("第二课堂取消报名", subTitle, msg);
@@ -111,36 +114,36 @@ async function main() {
 }
 
 function getFirstPref(keys) {
-  for (const k of keys) {
-    const v = $.getdata(k);
-    console.log(`[pref] key=${k} value=${v ? '(set)' : '(empty)'}`);
-    if (v) return v.trim();
-  }
-  // 兼容额外可能键名
-  const extraKeys = ["course_id", "bit_sc_course_id", "DEKT_COURSEID"]; 
-  for (const k of extraKeys) {
-    const v = $.getdata(k);
-    console.log(`[pref] fallback key=${k} value=${v ? '(set)' : '(empty)'}`);
-    if (v) return v.trim();
+  for (const key of keys) {
+    const value = $.getdata(key);
+    if (typeof value === "string" && value.trim()) return value.trim();
   }
   return "";
 }
 
-// 返回第一个存在的偏好值以及所使用的 BoxJS 键名
-function getFirstPrefWithKey(keys) {
-  for (const k of keys) {
-    const v = $.getdata(k);
-    console.log(`[pref] key=${k} value=${v ? '(set)' : '(empty)'}`);
-    if (v) return { key: k, value: String(v).trim() };
+function asId(value) {
+  if (!["number", "string"].includes(typeof value)) return "";
+  const id = String(value).trim();
+  return /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? id : "";
+}
+
+function readCancelTarget() {
+  const keyValues = KEY_COURSE_IDS.map(key => ({ key, value: $.getdata(key) }))
+    .filter(({ value }) => value != null && !(typeof value === "string" && !value.trim()));
+  if (keyValues.length) {
+    const courseId = asId(keyValues[0].value);
+    if (!courseId || keyValues.some(({ value }) => asId(value) !== courseId)) return null;
+    // explicitKey 只作“本次目标来自显式键”的分支旗标；清理时由 clearExplicitKeys
+    // 逐键重读比对，清除全部仍指向本目标的同值键（getdata 可能返回数字，asId 统一归一化比对）
+    return { courseId, courseTitle: "", owner: "", explicitKey: keyValues[0].key };
   }
-  // 兼容额外可能键名
-  const extraKeys = ["course_id", "bit_sc_course_id", "DEKT_COURSEID"];
-  for (const k of extraKeys) {
-    const v = $.getdata(k);
-    console.log(`[pref] fallback key=${k} value=${v ? '(set)' : '(empty)'}`);
-    if (v) return { key: k, value: String(v).trim() };
-  }
-  return { key: "", value: "" };
+
+  const record = $.getdata(KEY_LAST_SIGNUP);
+  const last = tryParseJSON(record);
+  const courseId = asId(last?.id);
+  const owner = asId(last?.user_id);
+  if (!courseId || !owner) return null;
+  return { courseId, courseTitle: last.title || "", owner, record };
 }
 
 function tryParseJSON(s) {
@@ -180,7 +183,7 @@ function httpPost(url, headers, body) {
   const sh = sanitizeHeaders(headers);
   debugLog(`[httpPostDebug] POST ${url} headers=${JSON.stringify(sh)} body=${String(body).slice(0,400)}`);
   return new Promise((resolve) => {
-    $.post({ url, headers, body }, (err, resp, data) => {
+    $.post({ url, headers, body, timeout: REQUEST_TIMEOUT_MS }, (err, resp, data) => {
       if (err) {
         debugLog(`[httpPostDebug] ERROR ${url} err=${err}`);
         resolve({ err });
@@ -201,7 +204,7 @@ function httpGet(url, headers) {
   if (headersForGet['content-length']) delete headersForGet['content-length'];
   debugLog(`[httpGetDebug] GET ${url} headers=${JSON.stringify(sanitizeHeaders(headersForGet))}`);
   return new Promise((resolve) => {
-    $.get({ url, headers: headersForGet }, (err, resp, data) => {
+    $.get({ url, headers: headersForGet, timeout: REQUEST_TIMEOUT_MS }, (err, resp, data) => {
       if (err) { debugLog(`[httpGetDebug] ERROR ${url} err=${err}`); resolve({ err }); return; }
       const status = resp && (resp.statusCode ?? resp.status);
       debugLog(`[httpGetDebug] RESP ${url} status=${status}`);
@@ -228,9 +231,65 @@ function done(reason) {
   $.done({ ret: reason ? false : true, msg: reason || "OK" });
 }
 
-function toInt(v) {
-  const n = parseInt(String(v), 10);
-  return Number.isFinite(n) ? n : undefined;
+// 取消成功后清空所有值仍指向本次目标 courseId 的显式取消键（两键同值时清两键，不同值/期间被改的键不动）；
+// 逐键写前重读比对当前值仍匹配才清，避免抹掉其间改过的新意图。setdata 返回 false 记为失败，由调用方在通知里警告（U1）。
+function clearExplicitKeys(target) {
+  let cleared = false;
+  let failed = false;
+  for (const key of KEY_COURSE_IDS) {
+    try {
+      if (asId($.getdata(key)) !== target.courseId) continue;
+      if ($.setdata("", key) === false) {
+        failed = true;
+        console.log(`[unenroll] 清除取消课程 ID 失败: ${key} setdata 返回 false`);
+      } else {
+        cleared = true;
+      }
+    } catch (e) {
+      failed = true;
+      console.log(`[unenroll] 清除取消课程 ID 失败: ${key} ${e}`);
+    }
+  }
+  return { cleared, failed };
+}
+
+// 显式取消路径没有 owner 记录，用当前 token 查询账号 id（失败返回 ""，调用方据此跳过列表清理）
+async function fetchCurrentUserId(headers) {
+  try {
+    const profile = await httpGet(HOST + "/api/user/info", headers);
+    const user = tryParseJSON(profile.body);
+    if (profile.err || !(profile.status >= 200 && profile.status < 300) || user?.code !== 200) return "";
+    return asId(user.data?.id);
+  } catch (e) {
+    return "";
+  }
+}
+
+// 从待报名列表移除属于当前账号的该课程行：写回前重读最新列表，只删归属当前账号的行，
+// 保留其他行、其他账号行、无 user_id 的旧行以及并发新增的行；列表非法 JSON / 写回失败时不破坏原值。
+function removeOwnSignupRows(courseId, userId) {
+  const raw = $.getdata(KEY_SIGNUP_LIST);
+  if (raw == null || (typeof raw === "string" && !raw.trim())) return { status: "none" };
+  const list = tryParseJSON(raw);
+  if (!Array.isArray(list)) return { status: "malformed" };
+  if (!asId(userId)) return { status: "unverified" };
+  const filtered = list.filter(item => !(item && asId(item.id) === String(courseId) && asId(item.user_id) === String(userId)));
+  const removed = list.length - filtered.length;
+  if (!removed) return { status: "none" };
+  let ok;
+  try { ok = $.setdata(JSON.stringify(filtered), KEY_SIGNUP_LIST); } catch (e) { ok = false; }
+  if (ok === false) return { status: "write-failed", removed };
+  return { status: "removed", removed };
+}
+
+function signupListCleanupHint(result) {
+  switch (result.status) {
+    case "removed": return `\n🧹 已从待报名列表移除该课程${result.removed > 1 ? `（${result.removed} 项）` : ""}`;
+    case "malformed": return "\n⚠️ 待报名列表格式异常，未自动清理，请在 BoxJS 中核对";
+    case "unverified": return "\n⚠️ 未能确认当前账号，待报名列表未自动清理；如列表中仍有该课程请手动移除";
+    case "write-failed": return "\n⚠️ 待报名列表更新失败，请在 BoxJS 中核对";
+    default: return "";
+  }
 }
 
 // 将课程ID添加到黑名单
@@ -263,7 +322,10 @@ function addToBlacklist(courseId) {
     
     // 添加到黑名单
     blacklist.push(courseIdStr);
-    $.setdata(blacklist.join(","), KEY_BLACKLIST);
+    if ($.setdata(blacklist.join(","), KEY_BLACKLIST) === false) {
+      console.log(`[unenroll] 添加黑名单失败: 课程 ${courseIdStr} setdata 返回 false`);
+      return "\n⚠️ 添加黑名单失败，请手动检查";
+    }
     console.log(`[unenroll] 已将课程 ${courseIdStr} 添加到黑名单`);
     return "\n📝 已自动添加到黑名单";
   } catch (e) {
@@ -273,4 +335,4 @@ function addToBlacklist(courseId) {
 }
 
 // Env Polyfill（与 activities 保持一致，支持 QuanX）
-function Env(t, e) { class s { constructor(t) { this.env = t } } return new class { constructor(t) { this.name = t, this.logs = [], this.isSurge = !1, this.isQuanX = "undefined" != typeof $task, this.isLoon = !1 } getdata(t) { let e = this.getval(t); if (/^@/.test(t)) { const [, s, i] = /^@(.*?)\.(.*?)$/.exec(t), r = s ? this.getval(s) : ""; if (r) try { const t = JSON.parse(r); e = t ? this.getval(i, t) : null } catch (t) { e = "" } } return e } setdata(t, e) { let s = !1; if (/^@/.test(e)) { const [, i, r] = /^@(.*?)\.(.*?)$/.exec(e), o = this.getval(i), h = i ? "null" === o ? null : o || "{}" : "{}"; try { const e = JSON.parse(h); this.setval(r, t, e), s = !0, this.setval(i, JSON.stringify(e)) } catch (e) { const o = {}; this.setval(r, t, o), s = !0, this.setval(i, JSON.stringify(o)) } } else s = this.setval(t, e); return s } getval(t) { return this.isQuanX ? $prefs.valueForKey(t) : "" } setval(t, e) { return this.isQuanX ? $prefs.setValueForKey(t, e) : "" } msg(e = t, s = "", i = "", r) { if (this.isQuanX) { if (typeof $notify === 'function') { $notify(e, s, i, r) } else { console.log(`[notify] ${e} | ${s} | ${i}`) } } } get(t, e = (() => { })) { this.isQuanX && ("string" == typeof t && (t = { url: t }), t.method = "GET", $task.fetch(t).then(t => { e(null, t, t.body) }, t => e(t.error, null, null))) } post(t, e = (() => { })) { this.isQuanX && ("string" == typeof t && (t = { url: t }), t.method = "POST", $task.fetch(t).then(t => { e(null, t, t.body) }, t => e(t.error, null, null))) } done(t = {}) { this.isQuanX && (typeof $done === 'function') && $done(t) } }(t, e) }
+function Env(t, e) { class s { constructor(t) { this.env = t } } function fetchError(t) { if (typeof t === "string") return t || "UndefinedError"; if (t && typeof t === "object") return t.error || "UndefinedError"; return "UndefinedError" } return new class { constructor(t) { this.name = t, this.logs = [], this.isSurge = !1, this.isQuanX = "undefined" != typeof $task, this.isLoon = !1 } getdata(t) { let e = this.getval(t); if (/^@/.test(t)) { const [, s, i] = /^@(.*?)\.(.*?)$/.exec(t), r = s ? this.getval(s) : ""; if (r) try { const t = JSON.parse(r); e = t ? this.getval(i, t) : null } catch (t) { e = "" } } return e } setdata(t, e) { let s = !1; if (/^@/.test(e)) { const [, i, r] = /^@(.*?)\.(.*?)$/.exec(e), o = this.getval(i), h = i ? "null" === o ? null : o || "{}" : "{}"; try { const e = JSON.parse(h); this.setval(r, t, e), s = !0, this.setval(i, JSON.stringify(e)) } catch (e) { const o = {}; this.setval(r, t, o), s = !0, this.setval(i, JSON.stringify(o)) } } else s = this.setval(t, e); return s } getval(t) { return this.isQuanX ? $prefs.valueForKey(t) : "" } setval(t, e) { return this.isQuanX ? $prefs.setValueForKey(t, e) : "" } msg(e = t, s = "", i = "", r) { if (this.isQuanX) { if (typeof $notify === 'function') { $notify(e, s, i, r) } else { console.log(`[notify] ${e} | ${s} | ${i}`) } } } get(t, e = (() => { })) { this.isQuanX && ("string" == typeof t && (t = { url: t }), t.method = "GET", $task.fetch(t).then(t => { e(null, t, t.body) }, t => e(fetchError(t), null, null))) } post(t, e = (() => { })) { this.isQuanX && ("string" == typeof t && (t = { url: t }), t.method = "POST", $task.fetch(t).then(t => { e(null, t, t.body) }, t => e(fetchError(t), null, null))) } done(t = {}) { this.isQuanX && (typeof $done === 'function') && $done(t) } }(t, e) }

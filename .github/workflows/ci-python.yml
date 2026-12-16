@@ -28,6 +28,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r dekt_backend/requirements.txt
 
+      - name: Install Qt runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+
+      - name: Install PySide6
+        run: |
+          pip install "PySide6>=6.7.0"
+
       - name: Syntax check
         run: |
           python -m compileall dekt_backend dekt_gui_app/dekt_gui dekt_gui_app/main.py
@@ -37,7 +46,12 @@ jobs:
           PYTHONPATH=. pytest -q dekt_backend/tests
 
 
+      - name: Run GUI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          PYTHONPATH=. pytest -q dekt_gui_app/tests
+
       - name: Run offline DEKT contract tests
         run: |
-          PYTHONPATH=. python -m unittest discover -s dekt_gui_app/tests -p test_api_contract.py
-          node --test scripts/tests/dekt_contract.test.cjs
+          node --test scripts/tests/dekt_*.test.cjs

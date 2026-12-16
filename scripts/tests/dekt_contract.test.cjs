@@ -43,7 +43,7 @@ test('unknown, mismatched, malformed, and already enrolled never send POST', asy
     {code: 403, data: {course_id: '42', is_apply: false}},
   ]) {
     const fixture = mockMonitor(response);
-    const result = await fixture.autoSignup(42, 'fixture', {});
+    const result = await fixture.autoSignup(42, 'fixture', {}, () => () => {});
     assert.equal(result.skipped, true);
     assert.equal(fixture.readCount(), 1);
     assert.equal(fixture.writes.length, 0);
@@ -52,7 +52,7 @@ test('unknown, mismatched, malformed, and already enrolled never send POST', asy
 
 test('an explicitly unregistered course sends the existing action once', async () => {
   const fixture = mockMonitor({code: 200, data: {course_id: '42', is_apply: false}});
-  assert.equal((await fixture.autoSignup(42, 'fixture', {})).success, true);
+  assert.equal((await fixture.autoSignup(42, 'fixture', {}, () => () => {})).success, true);
   assert.deepEqual(fixture.writes, [{body: {course_id: 42, template_id: 'test'}, retries: 0}]);
 });
 
@@ -88,12 +88,12 @@ test('scheduled signup uses the personal status and does not keep a burst path',
       return {code: 200};
     },
   }, 'autoSignup');
-  assert.equal((await signup(42, {})).alreadyEnrolled, true);
+  assert.equal((await signup(42, {}, () => () => {})).alreadyEnrolled, true);
   reply.data.is_apply = null;
-  assert.equal((await signup(42, {})).skipped, true);
+  assert.equal((await signup(42, {}, () => () => {})).skipped, true);
   assert.equal(writes, 0);
   reply.data.is_apply = false;
-  assert.equal((await signup(42, {})).success, true);
+  assert.equal((await signup(42, {}, () => () => {})).success, true);
   assert.equal(writes, 1);
 });
 
@@ -141,7 +141,7 @@ test('title, body, and place blacklists match only their own scopes', async () =
     return {code: 200, data: {
       id: Number(id),
       body: bodies[id] || '',
-      time_place: id === '1664' ? '良乡校区文萃楼' : (id === '2996' ? '中关村校区研教楼101报告厅' : ''),
+      time_place: id === '1664' ? '良乡校区文萃楼' : (id === '2996' ? '中关村校区研教楼101报告厅' : '正常地点'),
     }};
   });
   const headers = {Authorization: 'Bearer fixture'};
@@ -186,7 +186,7 @@ test('embedded fields avoid extra requests and title words do not hit place/body
   assert.equal(calls, 0);
 });
 
-test('blacklist skips detail request when no keywords or no match, tolerates failure, and checks approval', async () => {
+test('blacklist skips detail request when no keywords or no match, blocks unverifiable details, and checks approval', async () => {
   const urls = [];
   const {matchCourseBlacklist, stripHtmlToText, isCourseApproved} = loadBlacklistMatcher(async (url) => {
     urls.push(url);
@@ -197,8 +197,8 @@ test('blacklist skips detail request when no keywords or no match, tolerates fai
   assert.equal(await matchCourseBlacklist({id: 100, title: '任意'}, [], [], [], headers, new Map()), null);
   assert.equal(urls.length, 0);
 
-  assert.equal(await matchCourseBlacklist({id: 105, title: '普通活动'}, [], ['研讨会'], [], headers, new Map()), null);
-  assert.equal(await matchCourseBlacklist({id: 106, title: '海报活动'}, [], [], ['中关村'], headers, new Map()), null);
+  assert.equal((await matchCourseBlacklist({id: 105, title: '普通活动'}, [], ['研讨会'], [], headers, new Map())).scope, 'unverified');
+  assert.equal((await matchCourseBlacklist({id: 106, title: '海报活动'}, [], [], ['中关村'], headers, new Map())).scope, 'unverified');
   assert.equal(stripHtmlToText('<style>p{color:red}</style><p>第一段</p><p>第二&amp;第三</p>'), '第一段\n第二&第三');
   assert.deepEqual(urls, [
     'https://qcbldekt.bit.edu.cn/api/course/info/105',
@@ -273,11 +273,12 @@ test('monitor checkCourses skips unapproved, title-blacklisted, and body-blackli
       infoUrls.push(url);
       const id = url.split('/').pop();
       const bodies = {202: '<p>欢迎参加研讨会</p>', 203: '<p>正常内容</p>', 204: '<p>内部研讨会记录</p>'};
-      return {code: 200, data: {id: Number(id), body: bodies[id] || ''}};
+      const titles = {201: '单词打卡活动奖励', 202: '普通标题甲', 203: '正常活动', 204: '普通标题乙', 205: '未审核班级活动', 206: '沙河校区活动'};
+      return {code: 200, data: {id: Number(id), title: titles[id] || '普通活动', body: bodies[id] || '', time_place: '正常地点'}};
     },
   };
   // 将真实的筛选、黑名单匹配函数与 checkCourses 放进同一沙箱执行
-  const fnStart = monitor.indexOf('function normalizeFilterList');
+  const fnStart = monitor.indexOf('function readSignupQueue');
   const fnEnd = monitor.indexOf('function parseDurationMinutes', fnStart);
   const mainStart = monitor.indexOf('async function checkCourses');
   const mainEnd = monitor.indexOf('// 接口只读；确认不到状态时不提交报名。', mainStart);
@@ -290,7 +291,7 @@ test('monitor checkCourses skips unapproved, title-blacklisted, and body-blackli
 
   assert.deepEqual(signedUp, [203]);
   assert.deepEqual(JSON.parse(store.bit_sc_signup_list), []);
-  assert.deepEqual(JSON.parse(store.bit_sc_cache), {'1': 206});
+  assert.deepEqual(JSON.parse(store.bit_sc_cache), {'1': {'1': 206, '2': 205}});
   assert.deepEqual(infoUrls, [
     'https://qcbldekt.bit.edu.cn/api/course/info/204',
     'https://qcbldekt.bit.edu.cn/api/course/info/202',
@@ -323,6 +324,8 @@ test('scheduled signup re-checks ID, title, and body blacklists before submittin
     log() {},
     $: {getdata: (k) => store[k], msg: (...a) => removedNotices.push(a.join(' '))},
     async httpGet(url) {
+      if (url.endsWith('/209')) return {code: 200, data: {id: 209, title: '正常讲座', body: '普通内容', time_place: '正常地点'}};
+      if (url.endsWith('/207')) return {code: 200, data: {id: 207, title: '工数期中模考_监考&改卷人员活动加分统计', body: '普通内容'}};
       assert.ok(url.endsWith('/api/course/info/208') || url.endsWith('/api/course/info/210'));
       if (url.endsWith('/210')) {
         return {code: 200, data: {id: 210, title: '百家大讲堂', body: '<p>前沿讲座</p>', activity_address: '中关村校区研教楼101'}};
@@ -334,7 +337,7 @@ test('scheduled signup re-checks ID, title, and body blacklists before submittin
       return {code: 200};
     },
   };
-  const a = scheduled.indexOf('function stripHtmlToText');
+  const a = scheduled.indexOf('function signupIdBlocked');
   const b = scheduled.indexOf('// 接口只读；确认不到状态时不提交报名。', a);
   const c = scheduled.indexOf('async function autoSignup');
   const d = scheduled.indexOf('function httpGet', c);
@@ -395,7 +398,7 @@ function createFakeDate(nowMs) {
 }
 
 function loadMonitorScope(extraScope = {}) {
-  const fnStart = monitor.indexOf('function normalizeFilterList');
+  const fnStart = monitor.indexOf('function readSignupQueue');
   const fnEnd = monitor.indexOf('function parseDurationMinutes', fnStart);
   assert.ok(fnStart >= 0 && fnEnd > fnStart);
   const scope = {Date: createFakeDate(FIXED_NOW), ...extraScope};
@@ -446,10 +449,12 @@ async function runMonitorCheckCourses({store = {}, ongoing = [], upcoming = [], 
         const status = Number(new URL(url).searchParams.get('sign_status'));
         return {code: 200, data: {items: status === 1 ? upcoming : ongoing}};
       }
-      return {code: 200, data: {id: 1, body: ''}};
+      const detailId = Number(url.split('/').pop());
+      const detailRow = [...ongoing, ...upcoming].find(c => c.id === detailId);
+      return {code: 200, data: {id: detailId, title: detailRow?.title || '夹具活动', body: detailRow?.body || ''}};
     },
   };
-  const fnStart = monitor.indexOf('function normalizeFilterList');
+  const fnStart = monitor.indexOf('function readSignupQueue');
   const fnEnd = monitor.indexOf('function parseDurationMinutes', fnStart);
   const mainStart = monitor.indexOf('async function checkCourses');
   const mainEnd = monitor.indexOf('// 接口只读；确认不到状态时不提交报名。', mainStart);
@@ -480,7 +485,7 @@ test('with pickup disabled, only new courses opened within 24h auto-signup; firs
   // 首次运行（无缓存）：即使 1 小时前刚开放，也不自动报名存量活动，但要建立缓存并通知
   const firstRun = await runMonitorCheckCourses({ongoing: [fresh]});
   assert.deepEqual(firstRun.signedUp, []);
-  assert.deepEqual(JSON.parse(firstRun.store.bit_sc_cache), {'1': 3010});
+  assert.deepEqual(JSON.parse(firstRun.store.bit_sc_cache), {'1': {'1': 0, '2': 3010}});
   assert.match(firstRun.notices.join('\n'), /刚开放报名/);
 
   // 已有缓存 + 关闭捡漏：只自动报 24h 内新开放的；新出现在列表但早已开放的老活动仅通知不报名
@@ -493,7 +498,7 @@ test('with pickup disabled, only new courses opened within 24h auto-signup; firs
   assert.match(normal.notices.join('\n'), /昨天已开放/);
   assert.match(normal.notices.join('\n'), /红色传承/);
   assert.match(normal.notices.join('\n'), /未开启捡漏且非24小时内新开放/);
-  assert.deepEqual(JSON.parse(normal.store.bit_sc_cache), {'1': 3012});
+  assert.deepEqual(JSON.parse(normal.store.bit_sc_cache), {'1': {'1': 3000, '2': 3012}});
 
   // 缓存停在 2100 时遇到长期活动 2182：不自动报名，但仍推进缓存
   const staleCache = await runMonitorCheckCourses({
@@ -502,7 +507,7 @@ test('with pickup disabled, only new courses opened within 24h auto-signup; firs
   });
   assert.deepEqual(staleCache.signedUp, []);
   assert.match(staleCache.notices.join('\n'), /红色传承/);
-  assert.deepEqual(JSON.parse(staleCache.store.bit_sc_cache), {'1': 2182});
+  assert.deepEqual(JSON.parse(staleCache.store.bit_sc_cache), {'1': {'1': 2100, '2': 2182}});
 
   // 已有缓存 + 开启捡漏：进行中有名额的老活动仍按捡漏自动报名
   const pickup = await runMonitorCheckCourses({
@@ -520,5 +525,5 @@ test('ID-blacklisted courses still advance and persist cache even without update
   });
   assert.deepEqual(result.signedUp, []);
   assert.deepEqual(result.notices, []);
-  assert.deepEqual(JSON.parse(result.store.bit_sc_cache), {'1': 3010});
+  assert.deepEqual(JSON.parse(result.store.bit_sc_cache), {'1': {'1': 3010, '2': 3000}});
 });

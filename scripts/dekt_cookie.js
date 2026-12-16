@@ -141,8 +141,13 @@ async function syncToGist() {
         return;
     }
 
-    // 读取 Gist 现有内容
+    // 读取 Gist 现有内容；读取失败（ok===false）时放弃本次同步，绝不以空数据 PATCH 抹掉远端备份。
+    // 文件不存在时 getGist 返回 { ok: true, data: null }，仍继续用空现有数据创建。
     const gistResult = await getGist();
+    if (gistResult && gistResult.ok === false) {
+        log(`[社会实践] Gist 读取失败，放弃本次同步: ${gistResult.message || ""}`);
+        return;
+    }
     const existingData = gistResult && gistResult.ok && gistResult.data ? gistResult.data : {};
 
     // 合并 social_jsessionid
@@ -152,6 +157,9 @@ async function syncToGist() {
     // 读取 BoxJS 配置
     const boxjsConfig = {
         blacklist: $.getdata("bit_sc_blacklist"),
+        blacklist_keywords: $.getdata("bit_sc_blacklist_keywords"),
+        blacklist_body_keywords: $.getdata("bit_sc_blacklist_body_keywords"),
+        blacklist_place_keywords: $.getdata("bit_sc_blacklist_place_keywords"),
         signup_list: $.getdata("bit_sc_signup_list"),
         pickup_mode: $.getdata("bit_sc_pickup_mode"),
         filter_college: $.getdata("bit_sc_filter_college"),
@@ -280,6 +288,9 @@ async function updateGist(token, userId) {
     // 读取BoxJS相关配置项
     const boxjsConfig = {
         blacklist: $.getdata("bit_sc_blacklist"),
+        blacklist_keywords: $.getdata("bit_sc_blacklist_keywords"),
+        blacklist_body_keywords: $.getdata("bit_sc_blacklist_body_keywords"),
+        blacklist_place_keywords: $.getdata("bit_sc_blacklist_place_keywords"),
         signup_list: $.getdata("bit_sc_signup_list"),
         pickup_mode: $.getdata("bit_sc_pickup_mode"),
         filter_college: $.getdata("bit_sc_filter_college"),

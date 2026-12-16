@@ -38,6 +38,7 @@ const CONFIG = {
     notifyNoUpdateKey: "bit_sc_notify_no_update", // 无更新通知开关
     delayKey: "bit_sc_random_delay", // 随机延迟 Key
     signupListKey: "bit_sc_signup_list", // 待报名列表 Key
+    unverifiedKey: "bit_sc_unverified", // 待核实/已处理集合 Key（JSON {p:[待核实],h:[已处理]}；缺省 "{}"）
     filterCollegeKey: "bit_sc_filter_college",
     filterGradeKey: "bit_sc_filter_grade",
     filterTypeKey: "bit_sc_filter_type",
@@ -66,6 +67,7 @@ const CONFIG = {
     scriptMaxRuntimeMs: 60 * 1000,
     requestTimeoutMs: 15000,
     requestRetries: 1,
+    holdRecoveryMs: 10 * 60 * 1000, // 占位锁残留回收阈值：预检确证未报名且锁龄超过此值才允许回收重认领
     // 报名接口
     applyUrl: "https://qcbldekt.bit.edu.cn/api/course/apply",
     // 固定的 Template ID
@@ -79,10 +81,18 @@ const CONFIG = {
         await Promise.race([
             checkCourses(),
             new Promise((_, reject) => {
-                watchdogTimer = setTimeout(() => reject(new Error(`脚本运行超时(${CONFIG.scriptMaxRuntimeMs}ms)`)), CONFIG.scriptMaxRuntimeMs);
+                watchdogTimer = setTimeout(() => {
+                    CONFIG.writesStopped = true;
+                    reject(new Error(`脚本运行超时(${CONFIG.scriptMaxRuntimeMs}ms)`));
+                }, CONFIG.scriptMaxRuntimeMs);
             })
         ]);
     } catch (e) {
+        // 看门狗/异常收尾：同步落盘已推进进度（优先于通知失败原因）
+        let unprocessedCats = '';
+        try {
+            if (typeof CONFIG._flushProgress === 'function') unprocessedCats = CONFIG._flushProgress() || '';
+        } catch (_) {}
         let openUrl = "weixin://";
         try {
             const dynamicUrl = await getWechatJumpLink();
@@ -91,15 +101,51 @@ const CONFIG = {
         console.log(`[monitor] 未捕获异常: ${e}`);
         const errText = String(e);
         const isTimeout = errText.includes("脚本运行超时");
-        $.msg(isTimeout ? "⏱ 监控超时已中断" : "❌ 监控脚本异常", "", errText, { "open-url": openUrl });
+        const bodyText = unprocessedCats ? `${errText}\n未处理栏目：${unprocessedCats}` : errText;
+        $.msg(isTimeout ? "⏱ 监控超时已中断" : "❌ 监控脚本异常", "", bodyText, { "open-url": openUrl });
     } finally {
         if (watchdogTimer) clearTimeout(watchdogTimer);
+        CONFIG._deadlineMs = null;
         finishOnce();
     }
 })();
 
 // 监控逻辑 (运行在 Task 模式)
 async function checkCourses() {
+    const checkStartMs = Date.now();
+    // 看门狗预算：deadline 供 httpRequestWithRetry 在每次请求前检查/收缩超时；checkCourses 内各循环点主动检查提前收尾
+    const maxRuntimeMs = Number(CONFIG.scriptMaxRuntimeMs) || 60 * 1000;
+    const deadlineMs = checkStartMs + maxRuntimeMs;
+    CONFIG._deadlineMs = deadlineMs;
+    function budgetLeftMs() { return deadlineMs - Date.now(); }
+    function overBudget() { return budgetLeftMs() <= 2000; }
+    // 看门狗收尾状态须在任何可能挂死的请求（getUserId/checkSignupList）之前就绪：
+    // _flushProgress 落盘已推进进度并发送已累积的新课通知（发送后清空防重发），返回未处理栏目名
+    let notifyMsg = "";
+    let hasUpdate = false;
+    let openUrl = null;
+    const runState = { nextCatIndex: 0, finalizeCurrent: null };
+    let cacheForFlush = null;
+    let persistUnverifiedForFlush = null;
+    function flushCollectedNotices() {
+        if (hasUpdate && notifyMsg) {
+            try { $.msg("🆕 发现新课程", "", notifyMsg, { "open-url": openUrl || "weixin://" }); } catch (e) { console.log(`[Monitor] 累积通知发送失败: ${e}`); }
+        }
+        notifyMsg = "";
+        hasUpdate = false;
+    }
+    CONFIG._flushProgress = () => {
+        try {
+            if (runState.finalizeCurrent) runState.finalizeCurrent({ watchdog: true });
+            if (persistUnverifiedForFlush) { try { persistUnverifiedForFlush(); } catch (_) {} }
+            if (cacheForFlush) { try { $.setdata(JSON.stringify(cacheForFlush), CONFIG.cacheKey); } catch (_) {} }
+            flushCollectedNotices();
+            return CONFIG.categories.slice(runState.nextCatIndex).map(c => c.name).join('、');
+        } catch (_) { return ''; }
+    };
+    const policy = signupPolicy();
+    const originalQueue = readSignupQueue();
+    const queuedIds = new Set((originalQueue || []).filter(Boolean).map(row => String(row.id)));
     const token = $.getdata(CONFIG.tokenKey);
     const isDebug = $.getdata(CONFIG.debugKey) === "true";
     const isPickupMode = $.getdata(CONFIG.pickupKey) === "true";
@@ -107,7 +153,6 @@ async function checkCourses() {
     const randomDelay = parseInt($.getdata(CONFIG.delayKey) || "0");
     
     // 动态获取微信小程序跳转链接，失败时直接跳转微信
-    let openUrl = null;
     try {
         const dynamicUrl = await getWechatJumpLink();
         if (dynamicUrl) {
@@ -130,6 +175,7 @@ async function checkCourses() {
 
     // 解析自动报名栏目黑名单（支持 ID 或名称），
     // blacklistAutoCategoryIds/Names 为空数组表示无黑名单（允许所有栏目自动报名）
+    let categoriesVerified = true;
     let blacklistAutoCategoryIds = [];
     let blacklistAutoCategoryNames = [];
     try {
@@ -140,7 +186,7 @@ async function checkCourses() {
                 items = JSON.parse(raw);
             } else if (Array.isArray(filterAutoBlacklistCategoriesRaw)) {
                 items = filterAutoBlacklistCategoriesRaw;
-            } else if (raw.includes(',')) {
+            } else if (/[,，]/.test(raw)) {
                 items = raw.split(/[,，]/).map(s => s.trim()).filter(s => s);
             } else {
                 items = [raw];
@@ -161,8 +207,7 @@ async function checkCourses() {
         }
     } catch (e) {
         console.log(`[Debug] 解析自动报名栏目黑名单失败: ${e}`);
-        blacklistAutoCategoryIds = [];
-        blacklistAutoCategoryNames = [];
+        categoriesVerified = false;
     }
     // Debug 输出解析结果，帮助排查用户输入格式
     try {
@@ -187,7 +232,7 @@ async function checkCourses() {
     const blacklistPlaceKeywords = blacklistPlaceKeywordsStr.split(/[,，]/).map(kw => kw.trim()).filter(kw => kw);
 
     if (!token) {
-        $.msg("❌ 未找到 Token", "", "请先运行 bit_cookie.js 脚本，并进入微信小程序“第二课堂”刷新任意列表以获取 Token。");
+        $.msg("❌ 未找到 Token", "", "请先在第二课堂登录。");
         finishOnce();
         return;
     }
@@ -197,13 +242,30 @@ async function checkCourses() {
     headers['Content-Type'] = 'application/json;charset=utf-8';
 
     if (!headers['Authorization']) {
-        $.msg("❌ Token 无效", "", "请先运行 bit_cookie.js 脚本重新获取 Token。");
+        $.msg("❌ Token 无效", "", "请在第二课堂重新登录。");
         finishOnce();
         return;
     }
 
     // user_id 仅通过 token 对应的用户信息接口获取，不读取手动配置。
-    const userId = await getUserIdFromApi(headers);
+    // 401/预算错误上抛到这里走 Token 失效/预算用尽收尾（不再吞成空串靠后续请求再 401）
+    let userId = "";
+    try {
+        userId = await getUserIdFromApi(headers);
+    } catch (e) {
+        if (e && e.status === 401) {
+            $.msg("⚠️ Token 已失效", "", "请在第二课堂重新登录", { "open-url": openUrl || "weixin://" });
+            finishOnce();
+            return;
+        }
+        if (e && e.budgetExhausted) {
+            const remainingNames = CONFIG.categories.map(c => c.name).join('、');
+            $.msg("⏱ 本轮预算用尽", "", `未处理栏目：${remainingNames}\n已完成部分已保存，下轮继续`, { "open-url": openUrl || "weixin://" });
+            finishOnce();
+            return;
+        }
+        throw e;
+    }
 
 
 function normalizeAuthToken(token) {
@@ -213,8 +275,30 @@ function normalizeAuthToken(token) {
     return /^Bearer\s+/i.test(t) ? t : `Bearer ${t}`;
 }
     // --- 新增：检查待报名列表 (仅 Debug 模式) ---
-    if (isDebug) {
-        await checkSignupList(token, headers, userId);
+    if (isDebug && userId) {
+        let listTokenDead = false;
+        try {
+            listTokenDead = await checkSignupList(token, headers, userId);
+        } catch (e) {
+            if (e && e.budgetExhausted) {
+                const remainingNames = CONFIG.categories.map(c => c.name).join('、');
+                $.msg("⏱ 本轮预算用尽", "", `未处理栏目：${remainingNames}\n已完成部分已保存，下轮继续`, { "open-url": openUrl || "weixin://" });
+                finishOnce();
+                return;
+            }
+            if (e && e.status === 401) {
+                $.msg("⚠️ Token 已失效", "", "请在第二课堂重新登录", { "open-url": openUrl || "weixin://" });
+                finishOnce();
+                return;
+            }
+            throw e;
+        }
+        if (listTokenDead) {
+            // 待报名复检/预检遇 401：checkSignupList 已先落盘已完成行，这里走 Token 失效收尾，不再继续监控循环
+            $.msg("⚠️ Token 已失效", "", "请在第二课堂重新登录", { "open-url": openUrl });
+            finishOnce();
+            return;
+        }
     }
 
     if (isDebug) {
@@ -222,14 +306,193 @@ function normalizeAuthToken(token) {
         console.log(`[Debug] 筛选条件: 学院[${filterCollege}], 年级[${filterGrade}], 类型[${filterType}]`);
     }
 
-    // 读取上一次的缓存数据
-    let cache = JSON.parse($.getdata(CONFIG.cacheKey) || "{}");
+    // 读取上一次的缓存数据（坏 JSON 或非对象时回退空缓存，按首次运行处理）
+    let cache = {};
+    try {
+        const parsedCache = JSON.parse($.getdata(CONFIG.cacheKey) || "{}");
+        if (parsedCache && typeof parsedCache === "object" && !Array.isArray(parsedCache)) {
+            cache = parsedCache;
+        } else {
+            console.log(`[Monitor] 本地缓存格式异常，已回退为空缓存: ${JSON.stringify(parsedCache)}`);
+        }
+    } catch (e) {
+        console.log(`[Monitor] 解析本地缓存失败，已回退为空缓存: ${e}`);
+        cache = {};
+    }
     if (isDebug) {
         console.log(`[Debug] 本地缓存(上次最新ID): ${JSON.stringify(cache)}`);
     }
+    cacheForFlush = cache;
 
-    let notifyMsg = "";
-    let hasUpdate = false;
+    // 待核实/已处理集合：详情瞬时不可核实不推进水位并持久化下轮复查；已处理但水位被阻塞的 ID 记为已处理防重复通知/报名
+    const UNV_KEY = CONFIG.unverifiedKey || "bit_sc_unverified";
+    const UNV_MAX_PENDING = 50;
+    const UNV_MAX_PENDING_AGE_MS = 24 * 60 * 60 * 1000;
+    const UNV_MAX_HANDLED = 500;
+    const pendingByKey = new Map();
+    const handledByKey = new Map();
+    // 本轮加载时终局（超过24小时/超限淘汰）的待核实键集合：同轮仍瞬时失败不再重新入队
+    const terminalPendingKeys = new Set();
+    // 去重键统一为 (cat,id)，忽略 status（st 仅保留在条目上供文案/水位判定）；旧存档按此键加载时自动去重
+    function unvKey(catId, st, id) { return catId + ":" + id; }
+    function handledEntryFor(catId, id) { return handledByKey.get(unvKey(catId, null, id)) || null; }
+    // 水位按 (栏目,状态) 读取；旧数字缓存视为两状态共同水位（向后兼容）
+    function waterForStatus(catId, status) {
+        const raw = cache[catId];
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+            const v = Number(raw[status]);
+            return Number.isFinite(v) && v > 0 ? v : 0;
+        }
+        const legacy = Number(raw);
+        return Number.isFinite(legacy) && legacy > 0 ? legacy : 0;
+    }
+    function persistUnverified() {
+        try {
+            $.setdata(JSON.stringify({ p: Array.from(pendingByKey.values()), h: Array.from(handledByKey.values()) }), UNV_KEY);
+        } catch (e) { console.log(`[Monitor] 待核实集合保存失败: ${e}`); }
+    }
+    persistUnverifiedForFlush = persistUnverified;
+    const noticeBuckets = { pending: [], structural: [], evicted: [], expired: [] };
+    function flushNotices() {
+        if (noticeBuckets.pending.length) { $.msg("⚠️ 详情待核实（未报名）", "", noticeBuckets.pending.join("\n\n")); noticeBuckets.pending = []; }
+        if (noticeBuckets.structural.length) { $.msg("⚠️ 无法核实，未报名", "", noticeBuckets.structural.join("\n\n")); noticeBuckets.structural = []; }
+        if (noticeBuckets.expired.length) { $.msg("⚠️ 待核实超过24小时，已终局（未报名）", "", noticeBuckets.expired.join("\n\n")); noticeBuckets.expired = []; }
+        if (noticeBuckets.evicted.length) { $.msg("⚠️ 待核实超限，已终局（未报名）", "", noticeBuckets.evicted.join("\n\n")); noticeBuckets.evicted = []; }
+    }
+    function evictNoticeLine(entry, reason) {
+        const c = CONFIG.categories.find(x => x.id === entry.cat);
+        return `#${entry.id} 【${c ? c.name : '栏目' + entry.cat}】${entry.title || '未知名称'}\n${reason}，已移出待核实，未报名`;
+    }
+    // 终局桶与新建待核实桶互斥：条目被淘汰/过期时撤下本轮可能已排队的待核实通知行（以 #id 【栏目】 前缀匹配）
+    function discardPendingNotice(entry) {
+        if (!noticeBuckets.pending.length) return;
+        const c = CONFIG.categories.find(x => x.id === entry.cat);
+        const prefix = `#${entry.id} 【${c ? c.name : '栏目' + entry.cat}】`;
+        noticeBuckets.pending = noticeBuckets.pending.filter(line => !String(line).startsWith(prefix));
+    }
+    // 返回条目是否新建且仍在 pending 中：新建后同轮即被超限淘汰时终局桶已通知，调用方不再发待核实通知（双桶互斥）
+    function addPending(catId, status, course) {
+        const key = unvKey(catId, status, course.id);
+        const existing = pendingByKey.get(key);
+        if (existing) {
+            if (existing.st !== status) { existing.st = status; persistUnverified(); }
+            return false;
+        }
+        pendingByKey.set(key, { id: course.id, cat: catId, st: status, title: course.title || course.transcript_name || "未知名称", t: Date.now() });
+        if (pendingByKey.size > UNV_MAX_PENDING) {
+            const sorted = Array.from(pendingByKey.values()).sort((a, b) => (a.t || 0) - (b.t || 0));
+            for (const e of sorted.slice(0, pendingByKey.size - UNV_MAX_PENDING)) {
+                pendingByKey.delete(unvKey(e.cat, e.st, e.id));
+                terminalPendingKeys.add(unvKey(e.cat, e.st, e.id));
+                addHandledEntry(e.cat, e.st, e.id, true);
+                discardPendingNotice(e);
+                noticeBuckets.evicted.push(evictNoticeLine(e, "待核实数量超上限"));
+            }
+        }
+        persistUnverified();
+        return pendingByKey.has(key);
+    }
+    function removePending(catId, status, id) {
+        const changed = pendingByKey.delete(unvKey(catId, status, id));
+        if (changed) persistUnverified();
+        return changed;
+    }
+    // handled 条目可选终局标记 terminal：仅超过24h/超限淘汰时写入，后续轮次加载时据此重建 terminalPendingKeys
+    // 跨状态普通 handled（仅防重复通知/POST）不带标记、不终局；已有终局标记不因后续普通处理被清除
+    function addHandledEntry(catId, status, id, terminal) {
+        const key = unvKey(catId, status, id);
+        const existing = handledByKey.get(key);
+        if (existing) {
+            existing.st = status;
+            if (terminal) existing.terminal = true;
+            return;
+        }
+        const entry = { id, cat: catId, st: status, t: Date.now() };
+        if (terminal) entry.terminal = true;
+        handledByKey.set(key, entry);
+    }
+    // 任一状态有 handled 记录即命中（跨状态通知抑制用）
+    function isHandled(catId, status, id) {
+        return !!handledEntryFor(catId, id);
+    }
+    // 处理跳过判定（按本状态）：同状态已处理且水位仍被阻塞（id>本状态水位）才跳过；
+    // 本轮加载终局的条目放行一次复核（仍瞬时失败时走终局不重新入队），跨状态 handled 不跳过以保留捡漏/新鲜 POST 资格
+    function isHandledBlocked(catId, status, id) {
+        const e = handledEntryFor(catId, id);
+        if (!e) return false;
+        if (terminalPendingKeys.has(unvKey(catId, status, id))) return false;
+        if (e.st != null && e.st !== status) return false;
+        const w = e.st == null ? Math.min(waterForStatus(catId, 1), waterForStatus(catId, 2)) : waterForStatus(catId, e.st);
+        return Number(id) > w;
+    }
+    function blockerFor(catId, status) {
+        let min = Infinity;
+        for (const e of pendingByKey.values()) {
+            if (e.cat !== catId) continue;
+            if (e.st != null && e.st !== status) continue;
+            const n = Number(e.id);
+            if (n < min) min = n;
+        }
+        return min;
+    }
+    function notifyIncomplete(cat, status) {
+        const statusStr = CONFIG.statusMap[status] || status;
+        $.msg("⚠️ 分页未拉全", "", `${cat.name}（${statusStr}）本轮未完整拉取，不推进缓存，下轮重试`);
+    }
+    {
+        let stored = null;
+        try { stored = JSON.parse($.getdata(UNV_KEY) || "{}"); } catch (_) { stored = null; }
+        if (stored && typeof stored === "object") {
+            if (Array.isArray(stored.p)) for (const e of stored.p) { if (e && isSignupId(e.id)) pendingByKey.set(unvKey(e.cat, e.st, e.id), e); }
+            if (Array.isArray(stored.h)) for (const e of stored.h) { if (e && isSignupId(e.id)) handledByKey.set(unvKey(e.cat, e.st, e.id), e); }
+        }
+        // 跨轮识别终局：h 条目上的 terminal 标记在加载时重建本轮终局集合（普通跨状态 handled 无标记，不在此列）
+        for (const e of handledByKey.values()) {
+            if (e && e.terminal) terminalPendingKeys.add(unvKey(e.cat, e.st, e.id));
+        }
+        const cutoff = Date.now() - UNV_MAX_PENDING_AGE_MS;
+        let pruned = false;
+        for (const [k, e] of Array.from(pendingByKey.entries())) {
+            const w = e.st == null ? Math.min(waterForStatus(e.cat, 1), waterForStatus(e.cat, 2)) : waterForStatus(e.cat, e.st);
+            const expired = typeof e.t === "number" && e.t < cutoff;
+            if (expired || Number(e.id) <= w) {
+                pendingByKey.delete(k); pruned = true;
+                if (expired && Number(e.id) > w) {
+                    // 超过24小时终局：写入 handled 防同轮/下轮重新入队，只发一条终局说明（不声称已推进水位，分页不完整时水位仍不越过）
+                    terminalPendingKeys.add(k);
+                    addHandledEntry(e.cat, e.st, e.id, true);
+                    discardPendingNotice(e);
+                    noticeBuckets.expired.push(evictNoticeLine(e, "待核实超过24小时仍无法核实"));
+                }
+            }
+        }
+        if (pendingByKey.size > UNV_MAX_PENDING) {
+            const sorted = Array.from(pendingByKey.values()).sort((a, b) => (a.t || 0) - (b.t || 0));
+            for (const e of sorted.slice(0, pendingByKey.size - UNV_MAX_PENDING)) {
+                pendingByKey.delete(unvKey(e.cat, e.st, e.id)); pruned = true;
+                terminalPendingKeys.add(unvKey(e.cat, e.st, e.id));
+                addHandledEntry(e.cat, e.st, e.id, true);
+                discardPendingNotice(e);
+                noticeBuckets.evicted.push(evictNoticeLine(e, "待核实数量超上限"));
+            }
+        }
+        for (const [k, e] of Array.from(handledByKey.entries())) {
+            // handled 保留到两状态水位都越过该 ID（跨状态 🆕 通知抑制需要），不按条目自身状态水位提前剪枝
+            const w = Math.min(waterForStatus(e.cat, 1), waterForStatus(e.cat, 2));
+            if (Number(e.id) <= w) { handledByKey.delete(k); pruned = true; }
+        }
+        if (handledByKey.size > UNV_MAX_HANDLED) {
+            const sorted = Array.from(handledByKey.values()).sort((a, b) => (a.t || 0) - (b.t || 0));
+            for (const e of sorted.slice(0, handledByKey.size - UNV_MAX_HANDLED)) { handledByKey.delete(unvKey(e.cat, e.st, e.id)); pruned = true; }
+        }
+        if (pruned) persistUnverified();
+        flushNotices();
+    }
+    // 看门狗收尾回调已在 checkCourses 开始处赋值（runState/_flushProgress），此处只维护循环进度
+    let budgetExhausted = false;
+    let budgetFromCatIndex = CONFIG.categories.length;
+    let externalAbort = false;
+
     let isTokenExpired = false;
     
     // 统计数据
@@ -240,50 +503,157 @@ function normalizeAuthToken(token) {
     // 本次运行内的课程详情缓存，避免关键词黑名单检查重复请求同一课程
     const courseDetailCache = new Map();
 
-    // 遍历所有栏目
-    for (let cat of CONFIG.categories) {
-        const cachedCategoryMaxId = Number(cache[cat.id]) || 0;
-        let maxIdInThisLoop = cachedCategoryMaxId;
-        
+    // 直报（捡漏/新鲜）POST 前无条件核验详情：复用本轮 detailCache 避免重复请求，
+    // 分类与 shouldSkipBlacklistedSignup 一致：transient / structural / approval / blacklist(hit) / ok。
+    // 判断顺序：先命中类（审批/标题/正文/地点命中），后缺失类（已配置 scope 无可校验文本 → structural）。
+    // 401/budget 由 fetchCourseDetailChecked 上抛走整轮收尾。
+    async function verifyDetailForDirectSignup(course) {
+        const fetched = await fetchCourseDetailChecked(course.id, headers, courseDetailCache);
+        if (fetched.kind === "transient") return { kind: "transient" };
+        if (fetched.kind !== "ok") return { kind: "structural" };
+        const detail = fetched.detail;
+        const detailId = detail?.id ?? detail?.course_id;
+        if (!["string", "number"].includes(typeof detailId) || String(detailId) !== String(course.id)) {
+            return { kind: "structural" };
+        }
+        if (!isCourseApproved(detail)) return { kind: "approval" };
+        if (blacklistKeywords.length > 0) {
+            const hit = findKeywordInFields(collectCourseTextFields(detail, "title"), blacklistKeywords);
+            if (hit) return { kind: "blacklist", scope: "title", keyword: hit.keyword };
+        }
+        if (blacklistBodyKeywords.length > 0) {
+            const hit = findKeywordInFields(collectCourseTextFields(detail, "body"), blacklistBodyKeywords);
+            if (hit) return { kind: "blacklist", scope: "body", keyword: hit.keyword };
+        }
+        if (blacklistPlaceKeywords.length > 0) {
+            const hit = findKeywordInFields(collectCourseTextFields(detail, "place"), blacklistPlaceKeywords);
+            if (hit) return { kind: "blacklist", scope: "place", keyword: hit.keyword };
+        }
+        if (blacklistKeywords.length > 0 && !collectCourseTextFields(detail, "title").length) return { kind: "structural" };
+        if (blacklistBodyKeywords.length > 0 && !collectCourseTextFields(detail, "body").some(f => f.field !== "summary" && f.field !== "remark")) return { kind: "structural" };
+        if (blacklistPlaceKeywords.length > 0 && !collectCourseTextFields(detail, "place").length) return { kind: "structural" };
+        return { kind: "ok" };
+    }
+
+    // 遍历所有栏目（水位按栏目+状态分别保存；任一状态未完整拉取或仍有待核实 ID 时该状态水位不推进）
+    for (let catIndex = 0; catIndex < CONFIG.categories.length; catIndex++) {
+        const cat = CONFIG.categories[catIndex];
+        runState.nextCatIndex = catIndex;
+        if (overBudget()) { budgetExhausted = true; budgetFromCatIndex = Math.min(budgetFromCatIndex, catIndex); break; }
+        const oldWaters = { 1: waterForStatus(cat.id, 1), 2: waterForStatus(cat.id, 2) };
+        const seenMaxByStatus = { 1: oldWaters[1], 2: oldWaters[2] };
+        const completeByStatus = { 1: true, 2: true };
+        const processedByStatus = new Map(); // id -> status（本轮已确定处理过的活动）
+        const seenCategoryIds = new Set();
+        let catFinalized = false;
+        let activeStatus = null; // 看门狗触发时正在遍历的状态：该状态视为未完整，不按已更新的 seenMax 越水位
+        function finalizeCategory(opts) {
+            if (catFinalized) return;
+            catFinalized = true;
+            const watchdogFlush = !!(opts && opts.watchdog);
+            const newWaters = {};
+            for (const st of [1, 2]) {
+                let nw = oldWaters[st];
+                if (completeByStatus[st] && !(watchdogFlush && activeStatus === st)) {
+                    const blk = blockerFor(cat.id, st);
+                    nw = Math.min(seenMaxByStatus[st], blk === Infinity ? seenMaxByStatus[st] : blk - 1);
+                    if (nw < oldWaters[st]) nw = oldWaters[st];
+                }
+                newWaters[st] = nw;
+            }
+            cache[cat.id] = { 1: newWaters[1], 2: newWaters[2] };
+            let unvChanged = false;
+            for (const [pid, pst] of processedByStatus) {
+                // 保留 handled 直到两状态水位都越过该 ID：本状态水位被阻塞时防重复处理，跨状态时抑制重复 🆕 通知
+                if (Number(pid) > Math.min(newWaters[1], newWaters[2])) { addHandledEntry(cat.id, pst, pid, terminalPendingKeys.has(unvKey(cat.id, pst, pid))); unvChanged = true; }
+            }
+            for (const [k, e] of Array.from(handledByKey.entries())) {
+                if (e.cat !== cat.id) continue;
+                const w = Math.min(newWaters[1], newWaters[2]);
+                if (Number(e.id) <= w) { handledByKey.delete(k); unvChanged = true; }
+            }
+            if (unvChanged) persistUnverified();
+            // 每完成一个栏目立即落盘，看门狗/异常时已完成进度不丢失
+            try { $.setdata(JSON.stringify(cache), CONFIG.cacheKey); } catch (e) { console.log(`[Monitor] 保存栏目 ${cat.name} 缓存失败: ${e}`); }
+            flushNotices();
+        }
+        runState.finalizeCurrent = finalizeCategory;
+
         // 遍历状态：未开始(1), 进行中(2)
         for (let status of [1, 2]) {
-            const url = `https://qcbldekt.bit.edu.cn/api/course/list?page=1&limit=5&sign_status=${status}&transcript_index_id=${cat.id}&transcript_index_type_id=0`;
+            activeStatus = status;
+            if (isTokenExpired || budgetExhausted || externalAbort) { completeByStatus[status] = false; break; }
+            const pageLimit = 20;
+            const maxPages = 10;
+            const seenStatusIds = new Set();
+            let uniqueFetched = 0;
+            let statusStopReason = null; // done | incomplete | aborted
+            for (let page = 1; page <= maxPages; page++) {
+            if (CONFIG.writesStopped || $.getdata(CONFIG.tokenKey) !== token) { externalAbort = true; statusStopReason = 'aborted'; break; }
+            if (overBudget()) { budgetExhausted = true; budgetFromCatIndex = Math.min(budgetFromCatIndex, catIndex); statusStopReason = 'aborted'; break; }
+            const url = `https://qcbldekt.bit.edu.cn/api/course/list?page=${page}&limit=${pageLimit}&sign_status=${status}&transcript_index_id=${cat.id}&transcript_index_type_id=0`;
+            let pageNewUnique = 0;
+            let totalNum = NaN;
             
             try {
                 if (randomDelay > 0) {
-                    const delayMs = Math.floor(Math.random() * randomDelay * 1000);
+                    // 预算感知延迟：不超过剩余看门狗预算的一半，避免靠后栏目整轮撞超时被跳过
+                    const capMs = budgetLeftMs() > 0 ? Math.floor(budgetLeftMs() / 2) : 0;
+                    const delayMs = Math.min(Math.floor(Math.random() * randomDelay * 1000), capMs);
                     if (isDebug) console.log(`[Debug] 随机延迟: ${delayMs}ms`);
                     await new Promise(r => setTimeout(r, delayMs));
                 }
 
                 if (isDebug) console.log(`[Debug] 请求: ${cat.name} (状态${status})`);
                 const data = await httpGet(url, headers);
-                
+
                 if (isDebug) {
                     // 打印完整的响应数据以便调试
                     console.log(`[Debug] ${cat.name}(${status}) 原始响应: ${JSON.stringify(data)}`);
                 }
-                
+
                 // 检查 Token 是否失效
-                if (data && (data.code === 401 || data.message === "Unauthenticated.")) {
+                if (data && (Number(data.code) === 401 || data.message === "Unauthenticated." || data.msg === "Unauthenticated.")) {
                     isTokenExpired = true;
                     if (isDebug) console.log(`[Debug] Token 失效: ${JSON.stringify(data)}`);
+                    statusStopReason = 'aborted';
                     break;
                 }
 
-                if (data && data.code === 200 && data.data && data.data.items && data.data.items.length > 0) {
-                    const courses = data.data.items;
+                const itemsArr = (data && Number(data.code) === 200 && data.data && Array.isArray(data.data.items)) ? data.data.items : null;
+                if (!itemsArr) {
+                    // 非 200 信封或结构异常：本状态不算完整拉取，不推进水位
+                    completeByStatus[status] = false;
+                    notifyIncomplete(cat, status);
+                    statusStopReason = 'incomplete';
+                    break;
+                }
+                totalNum = data.data.total != null ? Number(data.data.total) : NaN;
+                const courses = itemsArr;
+
+                if (courses.length === 0) {
+                    // 空页：首页空=该状态本无数据（完整）；中间空页且 total 未取全=空中间页（不完整）
+                    if (page > 1 && Number.isFinite(totalNum) && totalNum > 0 && uniqueFetched < totalNum) {
+                        completeByStatus[status] = false;
+                        notifyIncomplete(cat, status);
+                        statusStopReason = 'incomplete';
+                    } else {
+                        statusStopReason = 'done';
+                    }
+                    break;
+                }
+                {
                     totalFetchedCount += courses.length;
                     
                     if (isDebug) {
                         // 打印新获取到的数据摘要
-                        const itemsSummary = courses.map(c => ({id: c.id, title: c.title}));
+                        const itemsSummary = courses.map(c => ({id: c ? c.id : undefined, title: c ? c.title : undefined}));
                         console.log(`[Debug] ${cat.name}(${status}) 解析到 ${courses.length} 条数据: ${JSON.stringify(itemsSummary)}`);
                         // 记录到全局调试列表
                         for (const c of courses) {
                             debugCourses.push({
-                                id: c.id,
-                                title: (c.title || c.transcript_name || "未知名称") + "",
+                                id: c ? c.id : undefined,
+                                title: ((c && (c.title || c.transcript_name)) || "未知名称") + "",
                                 category: cat.name,
                                 status
                             });
@@ -292,15 +662,28 @@ function normalizeAuthToken(token) {
 
                     // 遍历返回的课程
                     for (let course of courses) {
-                        // 只要拉到课程就先推进最大 ID 缓存（含黑名单/未审核/被筛选活动），避免下次重复当成新 ID
-                        const courseIdNum = Number(course.id);
-                        if (Number.isFinite(courseIdNum) && courseIdNum > maxIdInThisLoop) {
-                            maxIdInThisLoop = courseIdNum;
+                        if (overBudget()) { budgetExhausted = true; budgetFromCatIndex = Math.min(budgetFromCatIndex, catIndex); statusStopReason = 'aborted'; break; }
+                        if (CONFIG.writesStopped || $.getdata(CONFIG.tokenKey) !== token) { externalAbort = true; statusStopReason = 'aborted'; break; }
+                        if (!course || !isSignupId(course.id)) {
+                            console.log(`[Monitor][${cat.name}] 课程缺少 id，跳过该行: ${JSON.stringify(course)}`);
+                            continue;
                         }
+                        const courseIdNum = Number(course.id);
+                        if (courseIdNum > seenMaxByStatus[status]) seenMaxByStatus[status] = courseIdNum;
+                        const idKey = String(course.id);
+                        if (!seenStatusIds.has(idKey)) { seenStatusIds.add(idKey); uniqueFetched++; pageNewUnique++; }
+                        // 同一活动跨页/跨状态重复出现时本轮只处理一次
+                        if (seenCategoryIds.has(idKey)) continue;
+                        seenCategoryIds.add(idKey);
+                        // 历史轮已处理但水位被待核实/未完整拉取阻塞：本轮重见不再重复处理（按本状态判定，跨状态不跳过）
+                        if (isHandledBlocked(cat.id, status, course.id)) continue;
+                        const alreadyHandledAny = isHandled(cat.id, status, course.id);
 
-                        // 黑名单检查(ID)
-                        if (blacklist.includes(course.id.toString())) {
+                        // 黑名单检查(ID)：确定性已处理（内存快照 + signupIdBlocked 兼容 JSON/损坏格式 fail-closed）
+                        if (blacklist.includes(idKey) || signupIdBlocked(idKey)) {
                             if (isDebug) console.log(`[Debug][${cat.name}][ID:${course.id}] 在黑名单(ID)中，跳过: ${course.title || '未知名称'}`);
+                            removePending(cat.id, status, course.id);
+                            processedByStatus.set(idKey, status);
                             continue;
                         }
 
@@ -308,45 +691,56 @@ function normalizeAuthToken(token) {
 
                         // 计算剩余名额
                         let surplus = 0;
-                        if (course.surplus !== undefined) {
+                        if (course.surplus != null) {
                             surplus = course.surplus;
                         } else {
                             surplus = (course.max || 0) - (course.course_apply_count || 0);
                         }
 
-                        const isNew = course.id > (cache[cat.id] || 0);
-                        // 列表可能没有个人状态。仅用旧字段排除已报名，其余在写入前单独查询。
-                        const rowClaimsEnrollment = [true, 1, "1", "true"].includes(course.is_sign);
+                        const isNew = courseIdNum > oldWaters[status];
+                        // 已报名保护由 autoSignup 内部的个人状态预检负责
                         // 当前栏目是否允许自动报名/捡漏（黑名单模式：黑名单为空表示全部允许，否则黑名单中的栏目不允许）
                         const isCategoryBlacklisted = (
                             (blacklistAutoCategoryIds.length > 0 && blacklistAutoCategoryIds.includes(cat.id)) ||
                             (blacklistAutoCategoryNames.length > 0 && blacklistAutoCategoryNames.includes(cat.name))
                         );
-                        const isCategoryAllowedForAuto = !isCategoryBlacklisted;
-                        const isPickupTarget = isPickupMode && status === 2 && !rowClaimsEnrollment && surplus > 0 && isCategoryAllowedForAuto;
+                        const isCategoryAllowedForAuto = categoriesVerified && !isCategoryBlacklisted;
+                        const isPickupTarget = isPickupMode && status === 2 && surplus > 0 && isCategoryAllowedForAuto;
                         // 抢新保护：仅在该栏目已有历史缓存、发现新 ID 且报名在 24h 内刚开放时自动抢报；首次运行/长期活动不自动报
-                        const isFreshSignupTarget = status === 2 && cachedCategoryMaxId > 0 && isNew && isRecentlyStartedSignup(course, Date.now());
+                        const isFreshSignupTarget = status === 2 && oldWaters[2] > 0 && isNew && isRecentlyStartedSignup(course, Date.now());
 
+                        let transientUnverified = false;
+                        let transientPendingLine = null; // 瞬时待核实通知行文案（详情瞬时失败用默认行；占位锁/报名状态未知用专用行）
+                        let tokenAbortCourse = false;
+                        let budgetAbortCourse = false;
+                        let directTerminal = false;
                         // 如果课程ID大于缓存的ID，则是新课程；或者是捡漏模式下的捡漏目标；或者是未开始的课程(确保加入列表)
                         if (isNew || isPickupTarget || (status === 1)) {
                             
                             // --- 筛选逻辑 ---
                             const isMatch = matchesCourseFilters(course, filterCollege, filterGrade, filterType);
 
-                            // 审批状态与标题、正文/地点黑名单检查（仅对需要处理的课程拉取详情）
+                            // 审批状态与标题、正文/地点黑名单检查（仅对需要处理的课程拉取详情；401 由页级 catch 走 Token 失效收尾）
                             const approved = isCourseApproved(course);
                             const blacklistHit = (isMatch && approved)
                                 ? await matchCourseBlacklist(course, blacklistKeywords, blacklistBodyKeywords, blacklistPlaceKeywords, headers, courseDetailCache)
                                 : null;
+                            const hitTitle = course.title || course.transcript_name || '未知名称';
+                            const isTransientUnverified = !!(blacklistHit && blacklistHit.scope === "unverified" && blacklistHit.reason !== "structural");
+                            const isStructuralUnverified = !!(blacklistHit && blacklistHit.scope === "unverified" && blacklistHit.reason === "structural");
+                            if (isTransientUnverified) transientUnverified = true;
 
                             if (!approved) {
                                 console.log(`[Monitor][${cat.name}][ID:${course.id}] 未审核通过或未发布，跳过入列与报名: ${course.title || '未知名称'}`);
+                            } else if (isTransientUnverified) {
+                                // 瞬时不可核实：不入列、不报名、不推进水位；待核实条目新建时在轮末统一发通知（防重复通知）
+                            } else if (isStructuralUnverified) {
+                                // 结构性不可核实（记录不存在/ID 不匹配/缺少可校验字段）：视为已处理推进水位并通知，避免活锁
+                                noticeBuckets.structural.push(`#${course.id} 【${cat.name}】${hitTitle}\n详情无法核实，未报名`);
                             } else if (isMatch && blacklistHit) {
-                                const scopeLabel = ({title: "标题", body: "正文", place: "地点"})[blacklistHit.scope] || blacklistHit.scope;
+                                const scopeLabel = ({title: "标题", body: "正文", place: "地点", approval: "未审核"})[blacklistHit.scope] || blacklistHit.scope;
                                 console.log(`[Monitor][${cat.name}][ID:${course.id}] ${scopeLabel}命中黑名单关键词[${blacklistHit.keyword}]，跳过入列与报名: ${course.title || '未知名称'}`);
                             } else if (isMatch) {
-                                if (isNew) hasUpdate = true;
-                                
                                 const title = course.title || course.transcript_name || "未知名称";
                                 const signTime = course.sign_start_time || "未知";
                                 const place = course.time_place ? course.time_place.replace(/[\r\n]+/g, " ") : "未知地点";
@@ -360,46 +754,104 @@ function normalizeAuthToken(token) {
                                     const passBeforeEnqueue = matchesCourseFilters(course, filterCollege, filterGrade, filterType);
                                     if (!passBeforeEnqueue) {
                                         if (isDebug) console.log(`[Debug][${cat.name}][ID:${course.id}] 未通过筛选器，跳过加入待报名列表`);
+                                        removePending(cat.id, status, course.id);
+                                        processedByStatus.set(idKey, status);
                                         continue;
                                     }
 
                                     // 1. 加入待报名列表
-                                    let list = [];
-                                    try { list = JSON.parse($.getdata(CONFIG.signupListKey) || "[]"); } catch(e){}
-                                    if (!Array.isArray(list)) list = [];
-                                    
                                     let listMsg = "";
+                                    let autoIdMsg = "";
+                                    let enqueueDetailBlocked = false;
+                                    // S3：入列前与直报共用 verifyDetailForDirectSignup 无条件核验详情（复用 detailCache）。
+                                    // 只对本地通过、即将入列的新活动拉一次（isNew 且未在队列中），不给历史活动拉详情；
+                                    // transient 入 pending 不入列，structural/approval/黑名单命中不入列按已处理推进。
+                                    if (isNew && isCategoryAllowedForAuto && originalQueue && userId &&
+                                        !queuedIds.has(String(course.id)) && !signupIdBlocked(String(course.id)) &&
+                                        !CONFIG.writesStopped && $.getdata(CONFIG.tokenKey) === token && signupPolicy() === policy) {
+                                        const enqueueCheck = await verifyDetailForDirectSignup(course);
+                                        if (enqueueCheck.kind === "transient") {
+                                            transientUnverified = true;
+                                            enqueueDetailBlocked = true;
+                                        } else if (enqueueCheck.kind === "structural") {
+                                            enqueueDetailBlocked = true;
+                                            noticeBuckets.structural.push(`#${course.id} 【${cat.name}】${title}\n详情无法核实，未报名`);
+                                        } else if (enqueueCheck.kind === "approval") {
+                                            enqueueDetailBlocked = true;
+                                            console.log(`[Monitor][${cat.name}][ID:${course.id}] 未审核活动（详情 approval_status 未通过），跳过入列: ${title}`);
+                                        } else if (enqueueCheck.kind === "blacklist") {
+                                            enqueueDetailBlocked = true;
+                                            console.log(`[Monitor][${cat.name}][ID:${course.id}] 详情${enqueueCheck.scope}命中黑名单关键词[${enqueueCheck.keyword}]，跳过入列: ${title}`);
+                                        }
+                                    }
+                                    if (!enqueueDetailBlocked) {
+                                    const list = readSignupQueue();
                                     if (!isCategoryAllowedForAuto) {
                                         listMsg = "\n⚠️ 栏目在BoxJS自动报名黑名单中，未加入待报名列表";
-                                        if (isDebug) console.log(`[Debug][${cat.name}][ID:${course.id}] 命中BoxJS自动报名栏目黑名单，跳过入待报名列表`);
-                                    } else if (!list.some(i => i.id == course.id)) {
-                                        list.push({ id: course.id, title: title, time: signTime });
-                                        $.setdata(JSON.stringify(list), CONFIG.signupListKey);
-                                        listMsg = "\n📝 已加入待报名列表";
+                                    } else if (!list || !originalQueue || !userId || CONFIG.writesStopped ||
+                                        $.getdata(CONFIG.tokenKey) !== token || signupPolicy() !== policy ||
+                                        signupIdBlocked(String(course.id))) {
+                                        listMsg = "\n⚠️ 设置或账号未核实，未入列";
+                                    } else if (!queuedIds.has(String(course.id)) &&
+                                        !list.some(i => i && String(i.id) === String(course.id))) {
+                                        list.push({ id: course.id, title: title, time: signTime, user_id: userId });
+                                        queuedIds.add(String(course.id));
+                                        const stored = $.setdata(JSON.stringify(list), CONFIG.signupListKey);
+                                        listMsg = stored === false ? "\n⚠️ 待报名列表保存失败" : "\n📝 已加入待报名列表";
                                         if (isDebug) console.log(`[Debug] 加入待报名列表: ${title}`);
                                     }
 
                                     // 2. 更新旧版单ID (兼容)
-                                    let autoIdMsg = "";
                                     // if (course.id >= currentMaxSignupId) {
                                     //     $.setdata(course.id.toString(), CONFIG.signupCourseIdKey);
                                     //     currentMaxSignupId = course.id;
                                     //     autoIdMsg = `\n🎯 已自动设置报名ID: ${course.id}`;
                                     // }
                                     
-                                    if (isNew) {
+                                    if (isNew && !alreadyHandledAny) {
+                                        hasUpdate = true;
                                         notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n⏰ 报名时间: ${signTime}\n📍 ${place}${listMsg}${autoIdMsg}\n\n`;
+                                    }
                                     }
                                 } else if (status === 2) {
                                     // 进行中的课程，尝试自动报名
                                     let signupResultMsg = "";
                                     // 已有报名策略不变，实际写入还须通过个人状态预检。
-                                    if (!rowClaimsEnrollment && isCategoryAllowedForAuto && (isPickupTarget || isFreshSignupTarget)) {
+                                    if (!originalQueue || queuedIds.has(String(course.id))) {
+                                        signupResultMsg = "\n待报名列表中的活动由报名脚本处理";
+                                    } else if (isCategoryAllowedForAuto && (isPickupTarget || isFreshSignupTarget)) {
                                         const triggerLabel = isPickupTarget ? "捡漏模式" : "新发布活动";
                                         console.log(`[Monitor][${cat.name}][ID:${course.id}] 尝试自动报名(${triggerLabel}): ${title}`);
-                                        const signupRes = await autoSignup(course.id, token, headers);
-                                        
-                                        if (signupRes.success) {
+                                        // 直报 POST 前无条件核验详情（审批/黑名单/结构/瞬时分类），401/预算上抛由页级 catch 收尾
+                                        const directCheck = await verifyDetailForDirectSignup(course);
+                                        if (directCheck.kind === "transient") {
+                                            transientUnverified = true;
+                                        } else if (directCheck.kind === "structural") {
+                                            directTerminal = true;
+                                            noticeBuckets.structural.push(`#${course.id} 【${cat.name}】${title}\n详情无法核实，未报名`);
+                                        } else if (directCheck.kind === "approval") {
+                                            directTerminal = true;
+                                            console.log(`[Monitor][${cat.name}][ID:${course.id}] 未审核活动（详情 approval_status 未通过），跳过报名: ${title}`);
+                                        } else if (directCheck.kind === "blacklist") {
+                                            directTerminal = true;
+                                            console.log(`[Monitor][${cat.name}][ID:${course.id}] 详情${directCheck.scope}命中黑名单关键词[${directCheck.keyword}]，跳过报名: ${title}`);
+                                        } else {
+                                        let directHoldDiag = null;
+                                        const signupRes = await autoSignup(course.id, token, headers,
+                                            () => { directHoldDiag = {}; tryRecoverStaleSignupHold(course.id, userId, directHoldDiag); return claimSignup(course.id, userId, token, null, policy); });
+                                        if (signupRes.tokenExpired) {
+                                            // 预检/POST 遇 401：本轮停止，finalize 落盘后走 Token 失效收尾
+                                            isTokenExpired = true;
+                                            tokenAbortCourse = true;
+                                        }
+                                        if (signupRes.budgetExhausted) {
+                                            budgetExhausted = true;
+                                            budgetFromCatIndex = Math.min(budgetFromCatIndex, catIndex);
+                                            budgetAbortCourse = true;
+                                        }
+                                        if (CONFIG.writesStopped || $.getdata(CONFIG.tokenKey) !== token) {
+                                            externalAbort = true;
+                                        } else if (signupRes.success) {
                                             signupResultMsg = `\n✅ 自动报名成功: ${signupRes.message}`;
                                             // 存储最后一次成功报名的课程（JSON 对象，便于与待报名列表保持一致）
                                             try {
@@ -407,17 +859,31 @@ function normalizeAuthToken(token) {
                                                 $.setdata(JSON.stringify(lastObj), CONFIG.lastSignupKey);
                                                 console.log(`[Monitor] 📝 已记录最后成功报名: ${JSON.stringify(lastObj)}`);
                                             } catch (e) { console.log(`[Monitor] 记录最后报名失败: ${e}`); }
-                                            // 报名成功后自动加入黑名单，防止重复处理
+                                            // POST 成功拿到 200 即释放占位锁（与报名侧一致），加黑失败不连带锁残留
                                             try {
+                                                if (signupRes.release) signupRes.release();
                                                 const blMsg = addToBlacklist(course.id);
+                                                if (!blacklist.includes(String(course.id))) blacklist.push(String(course.id));
                                                 if (isDebug) console.log(`[Monitor] addToBlacklist: ${blMsg}`);
                                             } catch (e) { console.log(`[Monitor] 添加黑名单失败: ${e}`); }
-                                        } else {
-                                            signupResultMsg = `\n${signupRes.skipped ? "⚠️ 未发起报名" : "❌ 自动报名失败"}: ${signupRes.message}`;
+                                        } else if (!tokenAbortCourse && !budgetAbortCourse) {
+                                            signupResultMsg = `\n${signupRes.skipped ? "⚠️ 未发起报名" : (signupRes.businessRejected ? "❌ 报名被拒绝" : "❌ 自动报名失败")}: ${signupRes.message}`;
+                                            if (signupRes.alreadyEnrolled) {
+                                                // S1：确证已报名后清除本账号该课程占位锁（token/账号复核，失败不影响主流程）
+                                                try {
+                                                    if (userId && $.getdata(CONFIG.tokenKey) === token) $.setdata("", "bit_sc_apply_hold_" + userId + "_" + course.id);
+                                                } catch (_) {}
+                                            } else if (signupRes.skipped && ((directHoldDiag && directHoldDiag.holdBlocked) || signupRes.message === "无法确认个人报名状态")) {
+                                                // H2-2：鲜锁拦截/报名状态未知不是终局——入 pending 不推进水位，下轮复查（锁龄化后可回收重发）
+                                                transientUnverified = true;
+                                                transientPendingLine = (directHoldDiag && directHoldDiag.holdBlocked)
+                                                    ? `#${course.id} 【${cat.name}】${title}\n占位锁 bit_sc_apply_hold_${userId}_${course.id} 未过期，上次提交待核实，未报名；已记录，待下轮复查，确认未报名且已过等待期可删除该锁后重试`
+                                                    : `#${course.id} 【${cat.name}】${title}\n无法确认个人报名状态，未报名；已记录，待下轮复查`;
+                                            }
                                         }
 
-                                        // Debug模式 或 报名成功且非新课程 时发送单独通知
-                                        if (isDebug || (signupRes.success && !isNew)) {
+                                        // Debug模式 或 报名成功/失败待核实且非新课程 时发送单独通知（Token/预算中止不发）
+                                        if (!tokenAbortCourse && !budgetAbortCourse && !externalAbort && (isDebug || ((signupRes.success || signupRes.networkError || signupRes.businessRejected) && !isNew))) {
                                             const statusIcon = signupRes.success ? "✅" : "❌";
                                             // 构造正文，报名成功时补充时长
                                             let body = `#${course.id} ${title}\n${signupRes.message}`;
@@ -427,15 +893,15 @@ function normalizeAuthToken(token) {
                                             }
                                             $.msg(`${statusIcon} 自动报名${signupRes.success ? "成功" : "失败"}`, "", body);
                                         }
-                                    } else if (rowClaimsEnrollment) {
-                                        signupResultMsg = `\n⚠️ 已报名，跳过`;
+                                        }
                                     } else if (!isCategoryAllowedForAuto) {
                                         signupResultMsg = `\n⚠️ 在自动报名栏目黑名单中，跳过自动报名`;
                                     } else if (!isPickupMode) {
                                         signupResultMsg = `\n⚠️ 未开启捡漏且非24小时内新开放，跳过自动报名`;
                                     }
                                     
-                                    if (isNew) {
+                                    if (isNew && !transientUnverified && !directTerminal && !budgetAbortCourse && !alreadyHandledAny) {
+                                        hasUpdate = true;
                                         // 聚合通知：仅当报名成功时追加时长
                                         let extraDuration = "";
                                         if (signupResultMsg.startsWith("\n✅")) {
@@ -444,34 +910,97 @@ function normalizeAuthToken(token) {
                                         }
                                         notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n⏰ 报名时间: ${signTime}\n📍 ${place}${extraDuration}${signupResultMsg}\n\n`;
                                     }
-                                } else if (isNew) {
+                                } else if (isNew && !alreadyHandledAny) {
+                                    hasUpdate = true;
                                     notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n⏰ 报名时间: ${signTime}\n📍 ${place}\n\n`;
                                 }
                             } else {
                                 if (isDebug && isNew) console.log(`[Debug][${cat.name}][ID:${course.id}] 发现新课程(被筛选过滤): ${course.title}`);
                             }
                         }
+                        // 本轮结果归集：瞬时不可核实入待核实集合（水位不越过其 ID）；其余确定性结果记为已处理并清除待核实
+                        if (transientUnverified) {
+                            // H2-1：transient 优先入 pending 阻塞水位；仅已终局条目（加载剪枝写入带 terminal 标记的 handled，
+                            // 或本轮 terminalPendingKeys）不再重新入队。普通跨状态 handled 只防重复通知/POST，不终局。
+                            const handledEntryNow = handledEntryFor(cat.id, course.id);
+                            const isTerminalHandled = terminalPendingKeys.has(unvKey(cat.id, status, course.id)) || !!(handledEntryNow && handledEntryNow.terminal);
+                            if (isTerminalHandled) {
+                                removePending(cat.id, status, course.id);
+                                processedByStatus.set(idKey, status);
+                            } else if (addPending(cat.id, status, course)) {
+                                noticeBuckets.pending.push(transientPendingLine || `#${course.id} 【${cat.name}】${course.title || course.transcript_name || '未知名称'}\n详情暂时无法核实，未报名；已记录，待下轮复查`);
+                            }
+                        } else if (!tokenAbortCourse && !budgetAbortCourse) {
+                            removePending(cat.id, status, course.id);
+                            processedByStatus.set(idKey, status);
+                        }
+                        if (tokenAbortCourse || externalAbort || budgetAbortCourse) { statusStopReason = 'aborted'; break; }
+                    }
+                    // 分页停止判定：去重后累计 >= total、短页（total 缺失/<=0 时回退）或本页无新 id 即停；
+                    // 达到页数上限仍未停则截断，本状态不完整拉取、不推进水位
+                    if (!statusStopReason) {
+                        if (Number.isFinite(totalNum) && totalNum > 0) {
+                            if (uniqueFetched >= totalNum || pageNewUnique === 0) statusStopReason = 'done';
+                            else if (page >= maxPages) { completeByStatus[status] = false; notifyIncomplete(cat, status); statusStopReason = 'incomplete'; }
+                        } else {
+                            if (courses.length < pageLimit || pageNewUnique === 0) statusStopReason = 'done';
+                            else if (page >= maxPages) { completeByStatus[status] = false; notifyIncomplete(cat, status); statusStopReason = 'incomplete'; }
+                        }
                     }
                 }
             } catch (e) {
-                console.log(`❌ 获取 ${cat.name} (状态${status}) 失败: ${e}`);
-                if (e.toString().includes("401")) {
-                    isTokenExpired = true;
+                if (e && e.budgetExhausted) {
+                    budgetExhausted = true;
+                    budgetFromCatIndex = Math.min(budgetFromCatIndex, catIndex);
+                    completeByStatus[status] = false;
+                    statusStopReason = 'aborted';
                     break;
                 }
+                console.log(`❌ 获取 ${cat.name} (状态${status}) 第${page}页失败: ${e}`);
+                completeByStatus[status] = false;
+                if (e && (e.status === 401 || e.message === "HTTP 401" || String(e) === "HTTP 401" || Number(e.body?.code) === 401 || e.body?.message === "Unauthenticated." || e.body?.msg === "Unauthenticated.")) {
+                    isTokenExpired = true;
+                    statusStopReason = 'aborted';
+                } else {
+                    // 任一页失败：本状态未完整拉取，不推进水位，下轮重试
+                    notifyIncomplete(cat, status);
+                    statusStopReason = 'incomplete';
+                }
+                break;
             }
-            // 稍微延迟
-            await new Promise(r => setTimeout(r, 500));
+            if (statusStopReason === 'aborted') completeByStatus[status] = false;
+            if (statusStopReason) break;
+            }
+            activeStatus = null;
+            if (isTokenExpired || budgetExhausted || externalAbort) break;
+            // 稍微延迟（同样受剩余预算约束，避免单次等待耗尽看门狗预算）
+            const shortDelayMs = Math.min(500, budgetLeftMs() > 0 ? Math.floor(budgetLeftMs() / 2) : 0);
+            await new Promise(r => setTimeout(r, shortDelayMs));
         }
-        
+
+        // 栏目收尾：按各状态完整性与待核实阻塞计算水位并立即落盘（Token 失效中断时也先保存已推进进度）
+        finalizeCategory();
+        runState.nextCatIndex = catIndex + 1;
         if (isTokenExpired) break;
-        
-        // 更新该栏目的缓存ID
-        cache[cat.id] = maxIdInThisLoop;
+        if (budgetExhausted) break;
+        if (externalAbort) return;
     }
 
+    if (CONFIG.writesStopped || $.getdata(CONFIG.tokenKey) !== token) return;
     if (isTokenExpired) {
-        $.msg("⚠️ Token 已失效", "", "请重新进入小程序刷新列表获取新的 Token", { "open-url": openUrl });
+        // 先保存已推进的缓存并发出已累积的新课/报名通知，再发 Token 失效通知，避免吞掉本轮已发现结果
+        try { $.setdata(JSON.stringify(cache), CONFIG.cacheKey); } catch (e) { console.log(`[Monitor] Token 失效时保存缓存失败: ${e}`); }
+        flushCollectedNotices();
+        $.msg("⚠️ Token 已失效", "", "请在第二课堂重新登录", { "open-url": openUrl });
+        finishOnce();
+        return;
+    }
+
+    if (budgetExhausted) {
+        // 预算用尽主动收尾：已完成栏目与待核实集合已在 finalize 落盘；先发已累积通知，再告知未处理栏目
+        flushCollectedNotices();
+        const remainingNames = CONFIG.categories.slice(budgetFromCatIndex).map(c => c.name).join('、');
+        $.msg("⏱ 本轮预算用尽", "", `未处理栏目：${remainingNames}\n已完成部分已保存，下轮继续`, { "open-url": openUrl });
         finishOnce();
         return;
     }
@@ -501,7 +1030,7 @@ function normalizeAuthToken(token) {
 
     // 如果有更新，发送通知并保存新缓存
     if (hasUpdate) {
-        $.msg("🆕 发现新课程", "", notifyMsg, { "open-url": openUrl });
+        flushCollectedNotices();
     } else {
         // Debug 模式下无新课程不发送通知，仅打印日志
         if (isNotifyNoUpdate) {
@@ -517,26 +1046,60 @@ function normalizeAuthToken(token) {
     finishOnce();
 }
 
-// 接口只读；确认不到状态时不提交报名。
+// 接口只读；确认不到状态时不提交报名。401（HTTP 或信封 code===401）上抛由调用方走 Token 失效收尾。
 async function getPersonalEnrollment(courseId, headers) {
+    if (!["string", "number"].includes(typeof courseId)) return null;
     const id = String(courseId);
     if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return null;
     try {
         const result = await httpGet(
             `https://qcbldekt.bit.edu.cn/api/course/status?course_id=${id}`, headers,
         );
+        if (Number(result?.code) === 401 || result?.message === "Unauthenticated." || result?.msg === "Unauthenticated.") {
+            const err = new Error("HTTP 401");
+            err.status = 401;
+            throw err;
+        }
         const data = result?.data;
-        if (result?.code !== 200 || String(data?.course_id) !== id ||
+        if (Number(result?.code) !== 200 || !["string", "number"].includes(typeof data?.course_id) ||
+            String(data.course_id) !== id ||
             typeof data?.is_apply !== "boolean") return null;
         return data.is_apply;
-    } catch (_) {
+    } catch (e) {
+        if (e && e.status === 401) throw e;
+        if (e && e.budgetExhausted) throw e;
         return null;
     }
 }
 
-// 自动报名函数
-async function autoSignup(courseId, token, headers) {
-    const enrollment = await getPersonalEnrollment(courseId, headers);
+// 从失败响应体提取后端 message（兼容已解析对象 / JSON 字符串 / 纯文本）
+function extractBackendMessage(body, fallback) {
+    let msg = "";
+    if (body && typeof body === "object") {
+        msg = body.message || body.msg || "";
+    } else if (typeof body === "string" && body.trim()) {
+        try {
+            const parsed = JSON.parse(body);
+            if (parsed && typeof parsed === "object") msg = parsed.message || parsed.msg || "";
+        } catch (_) {}
+        if (!msg) msg = body;
+    }
+    msg = String(msg || "").trim();
+    return msg || fallback;
+}
+
+// 自动报名：预检确认未报名后认领占位再 POST。错误分类：401→Token 失效（释放并停整轮）；
+// 4xx（非 401/408/409/429）→明确业务拒绝（释放占位，任务移出列表由调用方处理）；
+// 5xx/408/409/429/传输层异常→结果未知（保留占位，不自动重发）
+async function autoSignup(courseId, token, headers, beforePost) {
+    let enrollment;
+    try {
+        enrollment = await getPersonalEnrollment(courseId, headers);
+    } catch (e) {
+        if (e && e.status === 401) return { success: false, skipped: true, tokenExpired: true, message: "登录失效，请重新登录" };
+        if (e && e.budgetExhausted) return { success: false, skipped: true, budgetExhausted: true, message: "本轮预算用尽，未确认个人报名状态" };
+        throw e;
+    }
     if (enrollment !== false) {
         return {
             success: false, skipped: true, alreadyEnrolled: enrollment === true,
@@ -559,71 +1122,161 @@ async function autoSignup(courseId, token, headers) {
         method: "POST"
     };
 
+    const release = beforePost && beforePost();
+    if (!release) return {
+        success: false, skipped: true, message: "账号、队列或安全设置变化，或上次提交待核实；未发起报名"
+    };
     try {
         const result = await httpPost(options, CONFIG.requestTimeoutMs, 0);
-        if (result?.code === 200) {
-            return { success: true, message: result.message || "报名成功" };
-        } else {
-            return { success: false, message: result?.message || "未知错误" };
+        const envelopeCode = Number(result?.code);
+        // 401 信封（含 code:200 但 msg=Unauthenticated.）先判，与报名侧一致
+        if (envelopeCode === 401 || result?.message === "Unauthenticated." || result?.msg === "Unauthenticated.") {
+            release();
+            return { success: false, tokenExpired: true, message: "登录失效，请重新登录" };
         }
+        if (envelopeCode === 200) {
+            return { success: true, message: result.message || result.msg || "报名成功", release };
+        }
+        if (Number.isInteger(envelopeCode) && envelopeCode >= 400 && envelopeCode < 500 &&
+            envelopeCode !== 408 && envelopeCode !== 409 && envelopeCode !== 429) {
+            release();
+            return { success: false, businessRejected: true, statusCode: envelopeCode, message: `HTTP ${envelopeCode}: ${extractBackendMessage(result, "报名被拒绝")}` };
+        }
+        // HTTP 200 信封其余 code（5xx/408/409/429 等）：结果未知，保留占位锁
+        return { success: false, networkError: true, statusCode: Number.isInteger(envelopeCode) ? envelopeCode : undefined, message: `请求结果未知（code=${result?.code}），请核对我的活动；不会自动重发` };
     } catch (e) {
-        console.log(`[AutoSignup][ID:${courseId}] 异常: ${e}`);
-        return { success: false, message: `请求异常: ${e}` };
+        if (e && e.status === 401) {
+            release();
+            return { success: false, tokenExpired: true, message: "登录失效，请重新登录" };
+        }
+        if (e && e.budgetExhausted) {
+            // 预算检查在发送前拒绝，POST 未发出，释放占位
+            release();
+            return { success: false, skipped: true, budgetExhausted: true, message: "本轮预算用尽，未发起报名" };
+        }
+        if (e && Number.isInteger(e.status) && e.status >= 400 && e.status < 500 &&
+            e.status !== 408 && e.status !== 409 && e.status !== 429) {
+            release();
+            return { success: false, businessRejected: true, statusCode: e.status, message: `HTTP ${e.status}: ${extractBackendMessage(e.body, "报名被拒绝")}` };
+        }
+        const statusPart = e && Number.isInteger(e.status) ? `（HTTP ${e.status}）` : "";
+        return { success: false, networkError: true, statusCode: e && Number.isInteger(e.status) ? e.status : undefined, message: `请求结果未知${statusPart}，请核对我的活动；不会自动重发` };
     }
 }
 
 async function checkSignupList(token, headers, userId) {
-    let listStr = $.getdata(CONFIG.signupListKey) || "[]";
-    let list = [];
-    try {
-        list = JSON.parse(listStr);
-    } catch (e) {
-        console.log(`[CheckList] 解析列表失败: ${e}`);
-        return;
+    const list = readSignupQueue();
+    if (list && userId) {
+        try {
+            const retryState = readSignupRetryState();
+            if (pruneSignupRetryState(retryState, list, userId)) writeSignupRetryState(retryState);
+        } catch (e) { console.log(`[CheckList] 清理待报名重试状态失败: ${e}`); }
     }
-
-    if (!Array.isArray(list)) list = [];
-    if (list.length === 0) return;
-
-    console.log(`[CheckList] 检查待报名列表: ${list.length} 个任务`);
-    let hasChange = false;
-    let newList = [];
-
-    for (let item of list) {
-        let shouldRun = false;
-        // 时间判断: 0 或 过去时间
-        if (item.time == "0" || item.time === 0) {
-            shouldRun = true;
-        } else {
-            // 兼容 iOS 时间格式 2025-11-21 10:00:00 -> 2025/11/21 10:00:00
-            let timeStr = (item.time || "").replace(/-/g, '/');
-            let targetTime = new Date(timeStr).getTime();
-            let now = new Date().getTime();
-            
-            // 如果解析失败(NaN)，或者时间已到
-            if (!isNaN(targetTime) && now >= targetTime) {
-                shouldRun = true;
-            } else if (isNaN(targetTime)) {
-                console.log(`[CheckList][ID:${item.id}] 时间格式错误: ${item.time}，跳过`);
-            }
+    if (!list || !list.length) return false;
+    const finishedRows = [];
+    const forgetSignupRetry = (item) => {
+        try { clearSignupRetry(item, userId); } catch (e) { console.log(`[CheckList] 清理重试状态失败: ${e}`); }
+    };
+    const retainSignupRetry = (item, reason, notify) => {
+        let noted = { terminal: false, notify: true };
+        try {
+            noted = noteSignupRetry(item, userId, reason, Date.now());
+        } catch (e) {
+            console.log(`[CheckList][ID:${item && item.id}] 记录重试状态失败: ${e}`);
         }
-
-        if (shouldRun) {
-            const skipReason = await shouldSkipBlacklistedSignup(item.id, item.title, headers);
+        if (noted.terminal) {
+            finishedRows.push(item);
+            console.log(`[CheckList][ID:${item.id}] 连续失败超过24小时（${reason}），移出待报名列表`);
+            if (!CONFIG.writesStopped) {
+                const holdKey = "bit_sc_apply_hold_" + userId + "_" + item.id;
+                if (reason === "hold" || reason === "post") {
+                    $.msg("报名结果超过24小时未确认", "", `#${item.id} ${item.title || ""}\n超过24小时仍无法确认上次提交结果，已停止自动重试并移出待报名列表。请先到我的活动确认；确认未报名且已过等待期可删除 BoxJS 的 ${holdKey} 后重新添加。`);
+                } else {
+                    $.msg("待报名超过24小时，未报名", "", `#${item.id} ${item.title || ""}\n超过24小时仍无法核实，已移出待报名列表，本次未提交报名。可稍后手动核实后重新添加。`);
+                }
+            }
+            return true;
+        }
+        console.log(`[CheckList][ID:${item.id}] 未完成（${reason}），保留待下轮`);
+        if (!CONFIG.writesStopped && noted.notify) notify();
+        return false;
+    };
+    for (const item of list) {
+        if (!ownsSignup(item, userId)) continue;
+        const targetTime = parseSignupTimeMs(item.time);
+        if (targetTime !== null && targetTime <= Date.now()) {
+            const policy = signupPolicy();
+            let skipReason = null;
+            try {
+                skipReason = await shouldSkipBlacklistedSignup(item.id, item.title, headers);
+            } catch (e) {
+                if (e && e.budgetExhausted) {
+                    // 预算用尽：先落盘已完成行，再上抛走预算收尾（不生成待核实）
+                    finishSignupRows(finishedRows, token);
+                    throw e;
+                }
+                if (e && e.status === 401) {
+                    // Token 失效：先落盘已完成行，再向调用方回传整轮停止
+                    finishSignupRows(finishedRows, token);
+                    return true;
+                }
+                throw e;
+            }
+            if (skipReason === "详情待核实") {
+                retainSignupRetry(item, "detail", () => {
+                    $.msg("详情待核实", "", `#${item.id} ${item.title || ""}\n详情暂时无法核实，保留待报名任务，下轮复查。24小时内自动复查且不重复提醒。`);
+                });
+                continue;
+            }
+            if (skipReason === "详情无法核实") {
+                forgetSignupRetry(item);
+                $.msg("无法核实，未报名", "", `#${item.id} ${item.title || ""}\n详情无法核实，已移出待报名列表`);
+                finishedRows.push(item);
+                continue;
+            }
             if (skipReason) {
+                forgetSignupRetry(item);
                 console.log(`[CheckList][ID:${item.id}] 命中${skipReason}，移出待报名列表，不提交报名`);
-                hasChange = true;
+                finishedRows.push(item);
                 continue;
             }
             console.log(`[CheckList][ID:${item.id}] 到达报名时间，开始报名... ${item.title}`);
-            const res = await autoSignup(item.id, token, headers);
+            let res;
+            let claimDiag = null;
+            try {
+                res = await autoSignup(item.id, token, headers,
+                    () => { claimDiag = {}; tryRecoverStaleSignupHold(item.id, userId, claimDiag); return claimSignup(item.id, userId, token, item, policy); });
+            } catch (e) {
+                if (e && e.budgetExhausted) {
+                    finishSignupRows(finishedRows, token);
+                    throw e;
+                }
+                if (e && e.status === 401) {
+                    finishSignupRows(finishedRows, token);
+                    return true;
+                }
+                throw e;
+            }
+            if (CONFIG.writesStopped || $.getdata(CONFIG.tokenKey) !== token) return false;
+            if (res.budgetExhausted) {
+                finishSignupRows(finishedRows, token);
+                const budgetErr = new Error("本轮预算用尽");
+                budgetErr.budgetExhausted = true;
+                throw budgetErr;
+            }
+            if (res.tokenExpired) {
+                finishSignupRows(finishedRows, token);
+                return true;
+            }
             
             if (res.success) {
+                forgetSignupRetry(item);
                 let body = `#${item.id} ${item.title}\n${res.message}`;
                 try {
                     const d = await getDurationByIdIfTime(item.id, headers);
                     if (d != null) body += `\n⏱ 时长: ${d}分钟`;
                 } catch (_) {}
+                if (CONFIG.writesStopped || $.getdata(CONFIG.tokenKey) !== token) return false;
                 $.msg("✅ 自动报名成功", "", body);
                 // 存储最后一次成功报名的课程（JSON 对象）
                 try {
@@ -631,23 +1284,49 @@ async function checkSignupList(token, headers, userId) {
                     $.setdata(JSON.stringify(lastObj), CONFIG.lastSignupKey);
                     console.log(`[CheckList] 📝 已记录最后成功报名: ${JSON.stringify(lastObj)}`);
                 } catch (e) { console.log(`[CheckList] 记录最后报名失败: ${e}`); }
-                hasChange = true; // 报名成功，移除
-                continue; // 不加入 newList
+                // POST 成功拿到 200 即释放占位锁（与报名侧一致），加黑失败不连带锁残留
+                try {
+                    if (res.release) res.release();
+                    const blMsg = addToBlacklist(item.id);
+                    console.log(`[CheckList] addToBlacklist: ${blMsg}`);
+                } catch (e) { console.log(`[CheckList] 添加黑名单失败: ${e}`); }
+                finishedRows.push(item); // 报名成功，移除
+                continue;
             } else if (res.alreadyEnrolled) {
-                // 服务器确认已经报名，无需为旧队列再次提交。
-                hasChange = true;
+                forgetSignupRetry(item);
+                // 服务器确认已经报名，无需为旧队列再次提交；清除本账号该课程占位锁（token/账号复核，失败不影响主流程）
+                try {
+                    if ($.getdata(CONFIG.tokenKey) === token && ownsSignup(item, userId)) $.setdata("", "bit_sc_apply_hold_" + userId + "_" + item.id);
+                } catch (_) {}
+                finishedRows.push(item);
+            } else if (res.businessRejected) {
+                forgetSignupRetry(item);
+                // 明确业务拒绝（服务端未受理）：移出待报名列表，通知带状态码与后端 message
+                $.msg("❌ 报名被拒绝", "", `#${item.id} ${item.title || ""}\n${res.message}`);
+                finishedRows.push(item);
+            } else if (claimDiag && claimDiag.holdBlocked) {
+                retainSignupRetry(item, "hold", () => {
+                    $.msg("报名被占位锁拦下", "", `#${item.id} ${item.title || ""}（${item.id}）。上次提交结果待核实，请先到我的活动确认；确认未报名且已过等待期可删除 BoxJS 的 bit_sc_apply_hold_${userId}_${item.id} 后重试，未报名，任务保留待下轮复查。24小时内自动复查且不重复提醒。`);
+                });
+            } else if (res.networkError) {
+                retainSignupRetry(item, "post", () => {
+                    $.msg("报名结果待核实", "", "#" + item.id + " " + res.message);
+                });
+            } else if (res.skipped && res.message === "无法确认个人报名状态") {
+                retainSignupRetry(item, "status", () => {
+                    $.msg("无法确认报名状态", "", `#${item.id} ${item.title || ""}\n无法确认个人报名状态，未提交报名，任务保留。24小时内自动复查且不重复提醒。`);
+                });
+            } else if (res.skipped) {
+                retainSignupRetry(item, "conflict", () => {
+                    $.msg("报名未提交", "", `#${item.id} ${item.title || ""}\n${res.message || "未发起报名"}，已保留待报名任务。24小时内自动复查且不重复提醒。`);
+                });
             } else {
                 console.log(`[CheckList][ID:${item.id}] 未完成: ${res.message}`);
-                newList.push(item);
             }
-        } else {
-            newList.push(item);
         }
     }
-
-    if (hasChange) {
-        $.setdata(JSON.stringify(newList), CONFIG.signupListKey);
-    }
+    finishSignupRows(finishedRows, token);
+    return false;
 }
 
 function httpGet(url, headers, timeout = CONFIG.requestTimeoutMs, retries = CONFIG.requestRetries) {
@@ -661,13 +1340,27 @@ function httpPost(options, timeout = CONFIG.requestTimeoutMs, retries = CONFIG.r
 function httpRequestWithRetry(method, options, timeout, retries) {
     return new Promise((resolve, reject) => {
         const sender = method === "GET" ? $.get.bind($) : $.post.bind($);
+        let statusRetried = false;
 
         const attempt = (remaining) => {
             const req = Object.assign({}, options || {});
-            req.timeout = timeout;
+            // 每次请求前检查剩余看门狗预算：不足则以预算错误拒绝（尚未发送）；超时收缩到剩余预算内，避免单请求跨越看门狗
+            const deadline = (typeof CONFIG !== 'undefined' && CONFIG && typeof CONFIG._deadlineMs === 'number') ? CONFIG._deadlineMs : null;
+            if (deadline != null) {
+                const leftMs = deadline - Date.now();
+                if (leftMs <= 0) {
+                    const budgetError = new Error("本轮预算用尽");
+                    budgetError.budgetExhausted = true;
+                    reject(budgetError);
+                    return;
+                }
+                req.timeout = Math.min(timeout, leftMs);
+            } else {
+                req.timeout = timeout;
+            }
             sender(req, (err, resp, data) => {
                 if (err) {
-                    if (remaining > 0) {
+                    if (method === "GET" && remaining > 0) {
                         console.log(`[http${method}] 请求失败，重试中(剩余${remaining}次): ${err}`);
                         setTimeout(() => attempt(remaining - 1), 800);
                         return;
@@ -677,8 +1370,27 @@ function httpRequestWithRetry(method, options, timeout, retries) {
                 }
 
                 const status = Number(resp && (resp.statusCode ?? resp.status));
-                if (status && (status < 200 || status >= 300)) {
-                    reject(new Error(`HTTP ${status}`));
+                if (!Number.isInteger(status) || status < 200 || status >= 300) {
+                    // 非 2xx 携带 status 与响应体后 reject（401 不重试），让调用方能按状态判定 Token 失效；
+                    // GET 状态码（408/429/502/503）重试至多一次（statusRetried 标志，requestRetries>1 时也不重复），POST 不重试
+                    const httpError = new Error(`HTTP ${status}`);
+                    httpError.status = status;
+                    if (typeof data === "string") {
+                        try {
+                            httpError.body = JSON.parse(data);
+                        } catch (e) {
+                            httpError.body = data;
+                        }
+                    } else {
+                        httpError.body = data;
+                    }
+                    if (method === "GET" && remaining > 0 && !statusRetried && (status === 408 || status === 429 || status === 502 || status === 503)) {
+                        statusRetried = true;
+                        console.log(`[http${method}] HTTP ${status}，重试中(剩余${remaining}次)`);
+                        setTimeout(() => attempt(remaining - 1), 800);
+                        return;
+                    }
+                    reject(httpError);
                     return;
                 }
                 try {
@@ -695,6 +1407,191 @@ function httpRequestWithRetry(method, options, timeout, retries) {
 }
 
 // 接口的 college / grade / student_type 可能是数组、JSON 字符串（如 "[]"）或 null。
+// 两个 QX 独立入口共用相同守卫；这里不保存 token。无原生 CAS，跨设备仍依赖服务端去重。
+function readSignupQueue() {
+    try {
+        const list = JSON.parse($.getdata(CONFIG.signupListKey) || "[]");
+        return Array.isArray(list) ? list : null;
+    } catch (_) { return null; }
+}
+
+function signupPolicy() {
+    return JSON.stringify([
+        CONFIG.blacklistKeywordsKey, CONFIG.blacklistBodyKeywordsKey, CONFIG.blacklistPlaceKeywordsKey,
+        "bit_sc_auto_blacklist_categories", "bit_sc_filter_college", "bit_sc_filter_grade",
+        "bit_sc_filter_type", "bit_sc_pickup_mode"
+    ].map(key => $.getdata(key) || ""));
+}
+
+function isSignupId(value) {
+    return ["string", "number"].includes(typeof value) &&
+        /^[1-9]\d*$/.test(String(value)) && Number.isSafeInteger(Number(value));
+}
+
+function ownsSignup(item, userId) {
+    return !!item && isSignupId(item.id) && isSignupId(userId) &&
+        isSignupId(item.user_id) && String(item.user_id) === String(userId);
+}
+
+function signupIdBlocked(id) {
+    const raw = String($.getdata(CONFIG.blacklistKey) || "").trim();
+    if (!raw.startsWith("[")) return raw.split(/[,，]/).some(v => v.trim() === id);
+    try {
+        const values = JSON.parse(raw);
+        return !Array.isArray(values) || values.some(v => String(v).trim() === id);
+    } catch (_) { return true; }
+}
+
+// 状态预检后、POST 前同步复查；已删除、改期、重复 ID、切换账号或黑名单变化一律停。
+function claimSignup(courseId, userId, token, item, policy) {
+    const id = String(courseId);
+    function current() {
+        if (!isSignupId(courseId) || !isSignupId(userId) || CONFIG.writesStopped ||
+            $.getdata(CONFIG.tokenKey) !== token || signupPolicy() !== policy ||
+            signupIdBlocked(id)) return false;
+        const list = readSignupQueue();
+        if (!list) return false;
+        const rows = list.filter(row => row && String(row.id) === id);
+        if (!item) return rows.length === 0;
+        return ownsSignup(item, userId) && rows.length === 1 &&
+            JSON.stringify(rows[0]) === JSON.stringify(item);
+    }
+    if (!current()) return null;
+
+    // 同一账号、活动跨监控和报名入口共用占位。断网/超时不清除，不能据下一次 false 盲重发。
+    const key = "bit_sc_apply_hold_" + userId + "_" + id;
+    const receipt = Date.now() + ":" + Math.random().toString(36).slice(2);
+    if ($.getdata(key) || $.setdata(receipt, key) === false || $.getdata(key) !== receipt) return null;
+    function release() {
+        try { if ($.getdata(key) === receipt) $.setdata("", key); } catch (_) {}
+    }
+    if (!current() || $.getdata(key) !== receipt) {
+        release();
+        return null;
+    }
+    return release;
+}
+
+// 只删本轮确实完成的原版本。以存储中的列表为准，切勿补回用户已经删除的项。
+function mergeSignupListForWriteback(latest, finished) {
+    const versions = new Set(finished.map(row => JSON.stringify(row)));
+    return latest.filter(row => !versions.has(JSON.stringify(row)));
+}
+
+function finishSignupRows(finished, token) {
+    // 看门狗触发时已成功的任务也必须先同步写回，故不查 writesStopped（只查 token 未变）
+    if (!finished.length || $.getdata(CONFIG.tokenKey) !== token) return;
+    const latest = readSignupQueue();
+    if (!latest) return;
+    const merged = mergeSignupListForWriteback(latest, finished);
+    if (merged.length !== latest.length) $.setdata(JSON.stringify(merged), CONFIG.signupListKey);
+}
+
+// 解析待报名时间：返回报名开始时刻（ms）；约定 "0"/0 为立即报名返回 0；
+// 空字符串/缺失/非法格式返回 null（保留本轮不处理，绝不能当成 0 立即报名）；
+// 纯数字按秒级转毫秒（已是毫秒级则原样）；裸时间串按 UTC+8 解析；带时区 ISO 直接解析
+function parseSignupTimeMs(value) {
+    if (!["number", "string"].includes(typeof value)) return null;
+    const text = String(value).trim();
+    if (text === "0") return 0;
+    if (text === "") return null;
+    if (/^\d+$/.test(text)) {
+        const n = Number(text);
+        if (!Number.isFinite(n)) return null;
+        return n < 100000000000 ? n * 1000 : n;
+    }
+    // 不用宽松 Date.parse 兜底：2 月 30 日、尾随文本等不能被静默归一成有效任务。
+    const match = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/i);
+    if (!match) return null;
+    const [, y, mo, d, h = "0", mi = "0", se = "0", fraction = "", zone = "+08:00"] = match;
+    const year = Number(y);
+    const month = Number(mo);
+    const day = Number(d);
+    const hour = Number(h);
+    const minute = Number(mi);
+    const second = Number(se);
+    if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null;
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+    if (day < 1 || day > daysInMonth) return null;
+    let offset = 0;
+    if (zone.toUpperCase() !== "Z") {
+        const zh = Number(zone.slice(1, 3)), zm = Number(zone.slice(-2));
+        if (zh > 23 || zm > 59) return null;
+        offset = (zone[0] === "-" ? -1 : 1) * (zh * 60 + zm);
+    }
+    return Date.UTC(year, month - 1, day, hour, minute - offset, second, Number((fraction + "000").slice(0, 3)));
+}
+
+// 到点报名连续失败的共享状态。键含报名时间，改期后重新计时。两个入口必须逐字一致。
+const SIGNUP_RETRY_KEY = "bit_sc_signup_retry";
+const SIGNUP_RETRY_TTL_MS = 24 * 60 * 60 * 1000;
+const SIGNUP_RETRY_TERMINAL_REASONS = ["detail", "status", "hold", "post"];
+
+function signupRetryKeyFor(userId, item) {
+    return String(userId) + ":" + String(item && item.id) + ":" + String(item && item.time);
+}
+
+function readSignupRetryState() {
+    try {
+        const parsed = JSON.parse($.getdata(SIGNUP_RETRY_KEY) || "{}");
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) { return {}; }
+}
+
+function writeSignupRetryState(state) {
+    try {
+        if ($.setdata(JSON.stringify(state), SIGNUP_RETRY_KEY) === false) {
+            console.log("[DEKT] 待报名重试状态保存失败");
+        }
+    } catch (e) {
+        console.log("[DEKT] 待报名重试状态保存失败: " + e);
+    }
+}
+
+function pruneSignupRetryState(state, queue, userId) {
+    const prefix = String(userId) + ":";
+    const live = new Set((queue || []).filter(row => row && ownsSignup(row, userId)).map(row => signupRetryKeyFor(userId, row)));
+    let changed = false;
+    for (const key of Object.keys(state)) {
+        if (!key.startsWith(prefix) || live.has(key)) continue;
+        delete state[key];
+        changed = true;
+    }
+    return changed;
+}
+
+function noteSignupRetry(item, userId, reason, now) {
+    const state = readSignupRetryState();
+    const key = signupRetryKeyFor(userId, item);
+    const prev = state[key] && typeof state[key] === "object" ? state[key] : null;
+    const first = !prev || typeof prev.t !== "number";
+    const t = first ? now : prev.t;
+    const notify = first || (reason === "post" && (!prev || prev.n !== "post"));
+    if (SIGNUP_RETRY_TERMINAL_REASONS.includes(reason) && now - t >= SIGNUP_RETRY_TTL_MS) {
+        if (state[key]) {
+            delete state[key];
+            writeSignupRetryState(state);
+        }
+        return { terminal: true, notify: true };
+    }
+    const entry = { t: t, r: reason, n: notify ? reason : prev && prev.n };
+    const changed = !prev || prev.t !== entry.t || prev.r !== entry.r || prev.n !== entry.n;
+    if (changed) {
+        state[key] = entry;
+        writeSignupRetryState(state);
+    }
+    return { terminal: false, notify: notify };
+}
+
+function clearSignupRetry(item, userId) {
+    const state = readSignupRetryState();
+    const key = signupRetryKeyFor(userId, item);
+    if (!Object.prototype.hasOwnProperty.call(state, key)) return;
+    delete state[key];
+    writeSignupRetryState(state);
+}
+
 function normalizeFilterList(value) {
     if (value == null || value === "") return [];
     if (Array.isArray(value)) return value;
@@ -712,6 +1609,51 @@ function normalizeFilterList(value) {
         return [text];
     }
     return [value];
+}
+
+// 解析占位锁值里的认领时间戳（毫秒）。锁值格式保持不变：claimSignup 写入纯文本
+// "<ms>:<随机串>"（与报名侧一致，claimSignup 只判非空与 release 时等值比较，从不解析内容），
+// 因此报名侧写入的锁也能被这里解析；JSON {"t":<ms>} 仅作兼容读取。无时间戳视为最旧（0）。
+function parseSignupHoldTimestamp(value) {
+    if (!value) return 0;
+    const text = String(value).trim();
+    if (text.startsWith("{")) {
+        try {
+            const parsed = JSON.parse(text);
+            const t = Number(parsed && parsed.t);
+            return Number.isFinite(t) && t > 0 ? t : 0;
+        } catch (_) { return 0; }
+    }
+    const match = text.match(/^(\d{10,})(?::|$)/);
+    return match ? Number(match[1]) : 0;
+}
+
+// 过期占位锁回收：仅供已确证 is_apply===false 的路径（autoSignup 调用 beforePost 前已预检）调用。
+// 锁龄未超过 CONFIG.holdRecoveryMs（默认 10 分钟）时不删、防重发；超过阈值才删除旧锁，
+// 让随后 claimSignup 重新认领。宁可多等阈值，不可误重发。
+function tryRecoverStaleSignupHold(courseId, userId, diag) {
+    const key = "bit_sc_apply_hold_" + userId + "_" + courseId;
+    let existing = "";
+    try { existing = $.getdata(key) || ""; } catch (_) { return false; }
+    if (!existing) return true;
+    const thresholdMs = Number(CONFIG.holdRecoveryMs) > 0 ? Number(CONFIG.holdRecoveryMs) : 10 * 60 * 1000;
+    const claimedAt = parseSignupHoldTimestamp(existing);
+    if (Date.now() - claimedAt >= thresholdMs) {
+        try {
+            if ($.setdata("", key) === false || $.getdata(key)) {
+                if (diag) diag.holdBlocked = true;
+                return false;
+            }
+        } catch (_) {
+            if (diag) diag.holdBlocked = true;
+            return false;
+        }
+        if (diag) diag.recovered = true;
+        console.log(`占位锁已过期（${Math.round((Date.now() - claimedAt) / 1000)}s），回收后重新认领: ${courseId}`);
+        return true;
+    }
+    if (diag) diag.holdBlocked = true;
+    return false;
 }
 
 function matchesCourseFilters(course, filterCollege, filterGrade, filterType) {
@@ -805,6 +1747,15 @@ function findKeywordInFields(fields, keywords) {
         const keyword = keywords.find(kw => text.includes(kw));
         if (keyword) return { keyword, field };
     }
+    // 回退匹配：正文被切成多段（如 <p>研</p><p>讨会</p>）时，去掉全部空白后双方再比对
+    for (const { field, text } of fields) {
+        const strippedText = String(text).replace(/\s+/g, "");
+        const keyword = keywords.find(kw => {
+            const strippedKw = String(kw).replace(/\s+/g, "");
+            return strippedKw && strippedText.includes(strippedKw);
+        });
+        if (keyword) return { keyword, field };
+    }
     return null;
 }
 
@@ -820,15 +1771,42 @@ function isCourseApproved(course) {
     return true;
 }
 
-// 兼容 iOS JavaScriptCore：将 "2026-12-15 20:49" 转为 "2026/12/15 20:49" 再解析
+// 解析课程时间：无时区裸字符串按 UTC+8 处理；已有偏移/Z 的 ISO 保持原样；
+// 数值按毫秒处理，但秒级数值（>=1e9 且 <1e12）自动转毫秒。
+// 字符串走严格日历校验（与 parseSignupTimeMs 同思路）：2 月 30 日等非法日期直接返回 null，
+// 避免 V8 归一化 / JavaScriptCore 拒绝带来的引擎差异
 function parseCourseTimeMs(value) {
     if (value === undefined || value === null || value === "") return null;
-    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (typeof value === "number") {
+        if (!Number.isFinite(value)) return null;
+        return value >= 1e9 && value < 1e12 ? value * 1000 : value;
+    }
     const text = String(value).trim();
     if (!text) return null;
-    const normalized = /^\d{4}-\d{2}-\d{2}/.test(text) ? text.replace(/-/g, "/").replace("T", " ") : text;
-    const ms = new Date(normalized).getTime();
-    return Number.isNaN(ms) ? null : ms;
+    if (/^-?\d+(?:\.\d+)?$/.test(text)) {
+        const num = Number(text);
+        return num >= 1e9 && num < 1e12 ? num * 1000 : num;
+    }
+    const match = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/i);
+    if (!match) return null;
+    const [, y, mo, d, h = "0", mi = "0", se = "0", fraction = "", zone = "+08:00"] = match;
+    const year = Number(y);
+    const month = Number(mo);
+    const day = Number(d);
+    const hour = Number(h);
+    const minute = Number(mi);
+    const second = Number(se);
+    if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null;
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+    if (day < 1 || day > daysInMonth) return null;
+    let offset = 0;
+    if (zone.toUpperCase() !== "Z") {
+        const zh = Number(zone.slice(1, 3)), zm = Number(zone.slice(-2));
+        if (zh > 23 || zm > 59) return null;
+        offset = (zone[0] === "-" ? -1 : 1) * (zh * 60 + zm);
+    }
+    return Date.UTC(year, month - 1, day, hour, minute - offset, second, Number((fraction + "000").slice(0, 3)));
 }
 
 // 仅当报名开始时间在最近 24 小时内（允许 5 分钟时钟误差）才视为“新开放报名”，防止长期活动/时间缺失被误抢
@@ -840,25 +1818,37 @@ function isRecentlyStartedSignup(course, nowMs, maxAgeMs = 24 * 60 * 60 * 1000) 
     return ageMs >= -5 * 60 * 1000 && ageMs <= maxAgeMs;
 }
 
-async function fetchCourseDetailForBlacklist(courseId, headers, detailCache) {
-    const id = String(courseId);
-    if (!/^[1-9]\d*$/.test(id)) return null;
+// 详情拉取并分类：ok=拿到详情（按 id 缓存进程内） / transient=网络/超时/非2xx/5xx/429（可下轮复查）
+// / structural=信封 code:-1 记录不存在或 200 无 data（终局）。401/预算抛出给调用方收尾；失败不缓存以免毒化本轮复查
+async function fetchCourseDetailChecked(courseId, headers, detailCache) {
+    const id = ["string", "number"].includes(typeof courseId) ? String(courseId) : "";
+    if (!/^[1-9]\d*$/.test(id)) return { kind: "structural" };
     if (detailCache && typeof detailCache.get === "function" && detailCache.has(id)) {
-        return detailCache.get(id);
+        return { kind: "ok", detail: detailCache.get(id) };
     }
-    let detail = null;
+    let resp;
     try {
-        const resp = await httpGet(`https://qcbldekt.bit.edu.cn/api/course/info/${id}`, headers);
-        if (resp && resp.code === 200 && resp.data && typeof resp.data === "object") {
-            detail = resp.data;
-        }
+        resp = await httpGet(`https://qcbldekt.bit.edu.cn/api/course/info/${id}`, headers);
     } catch (e) {
-        console.log(`[Monitor][ID:${id}] 获取课程详情以匹配黑名单失败: ${e}`);
+        if (e && e.status === 401) throw e;
+        if (e && e.budgetExhausted) throw e;
+        console.log(`[Monitor][ID:${id}] 获取课程详情失败（瞬时）: ${e}`);
+        return { kind: "transient" };
     }
-    if (detailCache && typeof detailCache.set === "function") {
-        detailCache.set(id, detail);
+    const envelopeCode = Number(resp?.code);
+    const envelopeText = resp?.message || resp?.msg || "";
+    if (envelopeCode === 401 || envelopeText === "Unauthenticated.") {
+        const err = new Error("HTTP 401");
+        err.status = 401;
+        throw err;
     }
-    return detail;
+    if (envelopeCode === -1 || String(envelopeText).includes("不存在")) return { kind: "structural" };
+    if (envelopeCode === 200 && resp.data && typeof resp.data === "object" && !Array.isArray(resp.data)) {
+        if (detailCache && typeof detailCache.set === "function") detailCache.set(id, resp.data);
+        return { kind: "ok", detail: resp.data };
+    }
+    if (envelopeCode === 200) return { kind: "structural" }; // 200 但无 data/data 非对象，无可校验字段
+    return { kind: "transient" };
 }
 
 // 标题、正文、地点三个黑名单分别只匹配对应字段；需要详情且本地未命中时按需拉取
@@ -872,7 +1862,6 @@ async function matchCourseBlacklist(course, titleKeywords, bodyKeywords, placeKe
         const titleHit = findKeywordInFields(collectCourseTextFields(course, "title"), titles);
         if (titleHit) return { ...titleHit, scope: "title" };
     }
-    if (bodies.length === 0 && places.length === 0) return null;
 
     if (bodies.length > 0) {
         const bodyHit = findKeywordInFields(collectCourseTextFields(course, "body"), bodies);
@@ -883,13 +1872,36 @@ async function matchCourseBlacklist(course, titleKeywords, bodyKeywords, placeKe
         if (placeHit) return { ...placeHit, scope: "place" };
     }
 
-    const hasEmbeddedBody = COURSE_BODY_FIELDS.some(
-        key => key in course && course[key] != null && (typeof course[key] === "object" || String(course[key]).trim() !== "")
+    // 按作用域决定是否拉详情：正文须有真实正文字段文本（仅 summary/remark 摘要不算已拿到正文），
+    // 地点须有非空地点文本；对应范围本地已提取到文本且未命中时跳过详情，保留少请求优化
+    const hasLocalBodyText = collectCourseTextFields(course, "body").some(
+        f => f.field !== "summary" && f.field !== "remark"
     );
-    if (hasEmbeddedBody || !headers) return null;
+    const hasLocalPlaceText = collectCourseTextFields(course, "place").length > 0;
+    const needBodyDetail = bodies.length > 0 && !hasLocalBodyText;
+    const needPlaceDetail = places.length > 0 && !hasLocalPlaceText;
+    const needTitleDetail = titles.length > 0 && !collectCourseTextFields(course, "title").length;
+    if (!needBodyDetail && !needPlaceDetail && !needTitleDetail) return null;
+    if (!headers) return { scope: "unverified", reason: "transient" };
 
-    const detail = await fetchCourseDetailForBlacklist(course.id, headers, detailCache);
-    if (!detail) return null;
+    const fetched = await fetchCourseDetailChecked(course.id, headers, detailCache);
+    if (fetched.kind === "transient") return { scope: "unverified", reason: "transient" };
+    if (fetched.kind !== "ok") return { scope: "unverified", reason: "structural" };
+    const detail = fetched.detail;
+    const detailId = detail?.id ?? detail?.course_id;
+    if (!["string", "number"].includes(typeof detailId) || String(detailId) !== String(course.id)) {
+        return { scope: "unverified", reason: "structural" };
+    }
+
+    // 详情明确未审核时，不以旧列表状态为准
+    if (!isCourseApproved(detail)) {
+        return { keyword: "未审核", field: "approval_status", scope: "approval" };
+    }
+    // 详情标题复检：到点复查旧标题或组织方改标题时，详情标题也要匹配标题黑名单
+    if (titles.length > 0) {
+        const detailTitleHit = findKeywordInFields(collectCourseTextFields(detail, "title"), titles);
+        if (detailTitleHit) return { ...detailTitleHit, scope: "title" };
+    }
     if (bodies.length > 0) {
         const detailBodyHit = findKeywordInFields(collectCourseTextFields(detail, "body"), bodies);
         if (detailBodyHit) return { ...detailBodyHit, scope: "body" };
@@ -898,22 +1910,45 @@ async function matchCourseBlacklist(course, titleKeywords, bodyKeywords, placeKe
         const detailPlaceHit = findKeywordInFields(collectCourseTextFields(detail, "place"), places);
         if (detailPlaceHit) return { ...detailPlaceHit, scope: "place" };
     }
+    if ((needBodyDetail && !collectCourseTextFields(detail, "body").some(f => !["summary", "remark"].includes(f.field))) ||
+        (needPlaceDetail && !collectCourseTextFields(detail, "place").length) ||
+        (needTitleDetail && !collectCourseTextFields(detail, "title").length)) return { scope: "unverified", reason: "structural" };
     return null;
 }
 
-// 到点报名前兜底检查：防止入列后新增黑名单关键词仍被自动报名
+// 到点报名前兜底检查：无条件拉详情核验审批状态，并用详情数据复检标题/正文/地点黑名单（不依赖本地标题或已配置关键词）
+// 返回 null=可报名；401 抛出由调用方走 Token 失效收尾
 async function shouldSkipBlacklistedSignup(courseId, title, headers) {
     const idStr = String(courseId);
-    const idBlacklist = String($.getdata(CONFIG.blacklistKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
-    if (idBlacklist.includes(idStr)) return "ID黑名单";
+    if (signupIdBlocked(idStr)) return "ID黑名单";
     const titles = String($.getdata(CONFIG.blacklistKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
     const bodies = String($.getdata(CONFIG.blacklistBodyKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
     const places = String($.getdata(CONFIG.blacklistPlaceKeywordsKey) || "").split(/[,，]/).map(s => s.trim()).filter(Boolean);
-    if (titles.length === 0 && bodies.length === 0 && places.length === 0) return null;
-    const hit = await matchCourseBlacklist({ id: courseId, title }, titles, bodies, places, headers, null);
-    if (!hit) return null;
-    const scopeLabel = ({title: "标题", body: "正文", place: "地点"})[hit.scope] || hit.scope;
-    return `${scopeLabel}黑名单[${hit.keyword}]`;
+    if (!headers) return "详情待核实";
+    const fetched = await fetchCourseDetailChecked(courseId, headers, null);
+    if (fetched.kind === "transient") return "详情待核实";
+    if (fetched.kind !== "ok") return "详情无法核实";
+    const detail = fetched.detail;
+    const detailId = detail?.id ?? detail?.course_id;
+    if (!["string", "number"].includes(typeof detailId) || String(detailId) !== idStr) return "详情无法核实";
+    if (!isCourseApproved(detail)) return "未审核活动";
+    // 先命中类（标题/正文/地点），后缺失类逐 scope 判断
+    if (titles.length > 0) {
+        const hit = findKeywordInFields(collectCourseTextFields(detail, "title"), titles);
+        if (hit) return `标题黑名单[${hit.keyword}]`;
+    }
+    if (bodies.length > 0) {
+        const hit = findKeywordInFields(collectCourseTextFields(detail, "body"), bodies);
+        if (hit) return `正文黑名单[${hit.keyword}]`;
+    }
+    if (places.length > 0) {
+        const hit = findKeywordInFields(collectCourseTextFields(detail, "place"), places);
+        if (hit) return `地点黑名单[${hit.keyword}]`;
+    }
+    if (titles.length > 0 && !collectCourseTextFields(detail, "title").length) return "详情无法核实";
+    if (bodies.length > 0 && !collectCourseTextFields(detail, "body").some(f => f.field !== "summary" && f.field !== "remark")) return "详情无法核实";
+    if (places.length > 0 && !collectCourseTextFields(detail, "place").length) return "详情无法核实";
+    return null;
 }
 
 function parseDurationMinutes(value) {
@@ -991,10 +2026,10 @@ async function getWechatJumpLink(pagePath = '/pages/index/index') {
     try {
         const result = await httpGet(apiUrl, {}, 3000, 0);
         
-        if (result.code === 200 && result.data) {
+        if (Number(result?.code) === 200 && result.data) {
             return result.data; // 返回 weixin://dl/business/?t=...
         } else {
-            console.error('获取微信小程序链接失败:', result.message);
+            console.error('获取微信小程序链接失败:', result.message || result.msg);
             return null;
         }
     } catch (error) {
@@ -1008,9 +2043,17 @@ async function getUserIdFromApi(headers) {
         const auth = headers && headers.Authorization ? headers.Authorization : "";
         if (!auth) return "";
         const r = await httpGet("https://qcbldekt.bit.edu.cn/api/user/info", { Authorization: auth });
-        if (r && r.code === 200 && r.data && r.data.id != null) return String(r.data.id);
-        if (r && r.id != null) return String(r.id);
+        if (Number(r?.code) === 401 || r?.message === "Unauthenticated." || r?.msg === "Unauthenticated.") {
+            const err = new Error("HTTP 401");
+            err.status = 401;
+            throw err;
+        }
+        if (Number(r?.code) === 200 && isSignupId(r.data?.id)) {
+            return String(r.data.id);
+        }
     } catch (e) {
+        if (e && e.status === 401) throw e;
+        if (e && e.budgetExhausted) throw e;
         console.log(`[monitor] 获取 user_id 失败: ${e}`);
     }
     return "";
@@ -1056,6 +2099,15 @@ function Env(t, e) {
         constructor(t) {
             this.env = t
         }
+    }
+    // $task.fetch 拒绝值安全取值：对象取 .error、字符串透传，其余/undefined 用 "UndefinedError"
+    function normalizeTaskError(reason) {
+        if (typeof reason === "string") return reason ? reason : "UndefinedError";
+        if (reason && typeof reason === "object") {
+            const err = reason.error;
+            if (err != null && err !== "") return err;
+        }
+        return "UndefinedError";
     }
     return new class {
         constructor(t) {
@@ -1108,14 +2160,14 @@ function Env(t, e) {
                 url: t
             }), t.method = "GET", $task.fetch(t).then(t => {
                 e(null, t, t.body)
-            }, t => e(t.error, null, null)))
+            }, t => e(normalizeTaskError(t), null, null)))
         }
         post(t, e = (() => {})) {
             this.isQuanX && ("string" == typeof t && (t = {
                 url: t
             }), t.method = "POST", $task.fetch(t).then(t => {
                 e(null, t, t.body)
-            }, t => e(t.error, null, null)))
+            }, t => e(normalizeTaskError(t), null, null)))
         }
         done(t = {}) {
             this.isQuanX && (typeof $done === 'function') && $done(t)

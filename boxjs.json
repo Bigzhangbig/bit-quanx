@@ -17,6 +17,8 @@
       "name": "北理工第二课堂",
       "keys": [
         "bit_sc_cache",
+        "bit_sc_unverified",
+        "bit_sc_signup_retry",
         "bit_sc_unenroll_course_id",
         "bit_sc_blacklist",
         "bit_sc_blacklist_keywords",
@@ -40,7 +42,7 @@
           "name": "取消报名课程ID",
           "val": "",
           "type": "text",
-          "desc": "输入要取消报名的课程ID（数字），留空则使用最后一次成功报名的课程ID"
+          "desc": "输入要取消报名的课程ID（数字），手动填写优先；留空则仅当最后成功报名记录带有与当前账号匹配的 user_id 时才回退使用该记录"
         },
         {
           "id": "bit_sc_last_signup",
@@ -48,6 +50,22 @@
           "val": "{}",
           "type": "text",
           "desc": "自动记录最后一次成功报名的课程，格式：{\"id\":123,\"title\":\"xx\",\"time\":\"2025-..\",\"user_id\":\"123456\"}",
+          "disabled": true
+        },
+        {
+          "id": "bit_sc_unverified",
+          "name": "待核实课程(自动)",
+          "val": "{}",
+          "type": "text",
+          "desc": "自动记录详情暂时拉不到的课程，下一轮会自动复查。一般不用手动修改。",
+          "disabled": true
+        },
+        {
+          "id": "bit_sc_signup_retry",
+          "name": "待报名重试状态(自动)",
+          "val": "{}",
+          "type": "text",
+          "desc": "自动记录到点报名连续失败的时间和原因；24 小时后自动移出待报名列表。一般不用手动修改。",
           "disabled": true
         },
         {
@@ -335,7 +353,7 @@
         {
           "name": "取消报名 - Unenroll",
           "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_unenroll.js",
-          "desc": "若未在 BoxJS 中指定取消报名课程ID，脚本将读取自动记录的最后一次成功报名课程（键：bit_sc_last_signup）并对其执行取消报名；取消成功后会自动将该课程ID添加到课程黑名单（键：bit_sc_blacklist）。"
+          "desc": "手动填写的取消报名课程ID优先；未填写时，仅当自动记录的最后一次成功报名课程（键：bit_sc_last_signup）带有与当前账号匹配的 user_id，才会回退用该记录取消报名；取消成功后会自动将该课程ID添加到课程黑名单（键：bit_sc_blacklist），并清除本次使用的取消课程ID、移除待报名列表中该课程（仅当前账号的行）。"
         },
         {
           "name": "签到 - Sign In",

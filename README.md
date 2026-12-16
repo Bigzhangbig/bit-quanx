@@ -29,7 +29,7 @@
 
 *   **`dekt_unenroll.js` (取消报名)**
     *   **功能**: 取消已报名的第二课堂课程。
-    *   **使用**: 手动运行，需在 BoxJS 配置课程 ID 和用户 ID。
+    *   **使用**: 手动运行，可在 BoxJS 配置取消报名课程 ID（`bit_sc_unenroll_course_id`）；留空时仅在最后成功报名记录带有与当前账号一致的 `user_id` 时回退使用该记录。
 
 *   **`dekt_clean_blacklist.js` (清理黑名单)**
     *   **功能**: 自动移除黑名单中已结束/已取消的课程 ID，保持黑名单整洁。
@@ -77,8 +77,8 @@
 
 * `GET /api/user/info`：仅需 `Authorization: Bearer <token>`，可从返回的 `data.id` 获取当前 `user_id`。
 * `POST /api/course/apply`（报名）：不强制要求 `user_id`。
-* `POST /api/course/cancelApply`（取消报名）：需要 `user_id`，缺失通常返回参数校验失败。
-* 约定：仅在取消报名链路自动补齐 `user_id`；其他脚本（报名/监控/查询）不自动补齐 `user_id`。
+* `POST /api/course/cancelApply`（取消报名）：HAR 实测请求体仅 `{ "course_id": <int> }` 即可成功返回 `{ "code": 200, "message": "取消成功" }`，不需要 `user_id`。
+* 回退约定：未填写取消报名课程 ID 时，仅当最后成功报名记录（`bit_sc_last_signup`）带有与当前账号一致的 `user_id` 才使用该记录回退取消；旧记录缺 `user_id` 会被拒绝，需手动填写取消 ID（`bit_sc_unenroll_course_id` / `dekt_unenroll_course_id`）。
 
 ### Copilot 提示词
 

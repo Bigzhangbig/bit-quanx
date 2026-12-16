@@ -4,7 +4,7 @@
  * 用法：
  *   1) 在项目根目录创建 .env，至少包含：
  *        bit_sc_token=Bearer xxxxx
- *        dekt_course_id=451             # 或 bit_sc_unenroll_course_id / DEKT_COURSE_ID（可选，留空则使用最后成功报名的课程）
+ *        bit_sc_unenroll_course_id=451 # 或 dekt_unenroll_course_id（可选，留空则使用最后成功报名的课程）
  *   2) 运行：
  *        node local_dekt_unenroll.js [--course=451]
  */
@@ -32,10 +32,9 @@ for (const a of args) {
 (function seedEnvFromArgs(){
   const $ = new Env('LocalSeed');
   if (argMap.course) {
-    $.setdata(String(argMap.course), 'dekt_course_id');
-    // 兼容其他键名
+    // 写入取消报名课程 ID（dekt_unenroll.js 仅信任这两个专用键）
     $.setdata(String(argMap.course), 'bit_sc_unenroll_course_id');
-    $.setdata(String(argMap.course), 'DEKT_COURSE_ID');
+    $.setdata(String(argMap.course), 'dekt_unenroll_course_id');
     console.log(`[LocalSeed] 写入课程ID: ${argMap.course}`);
   }
   if (argMap.token) {
