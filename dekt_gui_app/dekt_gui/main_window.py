@@ -201,6 +201,17 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
 
         # 个人详情widget
         self.profile_widget = ProfileWidget()
+        # A monotonic sequence number tags each profile reply, so a late or
+        # superseded reply (e.g. issued before the token changed) is dropped
+        # instead of being shown for the current account.
+        self._profile_summary_seq = 0
+        self._profile_detail_seq = 0
+        # Workers whose replies have not been delivered yet.  Holding them keeps
+        # each worker's signals object alive until its queued reply is read;
+        # releasing one early lets a newer signals object reuse its C++ address
+        # and the queued reply would resolve to that newer object in sender().
+        self._profile_inflight: dict[tuple[str, int], Worker] = {}
+        self.token_input.textChanged.connect(self._reset_profile)
         self.profile_widget.detail_requested.connect(self.on_profile_detail_request)
 
         self.status_label = QLabel("就绪")
@@ -398,6 +409,25 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
         worker.signals.done.connect(self._on_sign_refresh_done)
         self.pool.start(worker)
 
+    def _reset_profile(self) -> None:
+        # Advance both sequences so every reply still in flight is stale.
+        self._profile_summary_seq += 1
+        self._profile_detail_seq += 1
+        self.profile_widget.clear_data()
+        self.status_label.setText("凭据已变更")
+
+    def closeEvent(self, event) -> None:
+        # Disconnect profile replies first: the slots are lambdas capturing
+        # self, so a queued reply delivered after this window is destroyed
+        # could otherwise call into a deleted C++ object.
+        for worker in list(self._profile_inflight.values()):
+            try:
+                worker.signals.done.disconnect()
+            except RuntimeError:
+                pass  # not connected (or already gone); nothing to undo
+        self._profile_inflight.clear()
+        super().closeEvent(event)
+
     def on_profile_refresh(self, silent_if_no_token: bool = False) -> None:
         insecure = self.tls_insecure_checkbox.isChecked()
         token = self.token_input.text().strip()
@@ -407,8 +437,13 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
             return
 
         self._set_status("正在加载个人成绩...")
+        self._profile_summary_seq += 1
+        seq = self._profile_summary_seq
         worker = Worker(get_transcript_score, token, 12.0, insecure)
-        worker.signals.done.connect(self._on_profile_refresh_done)
+        self._profile_inflight[("summary", seq)] = worker
+        worker.signals.done.connect(
+            lambda result, seq=seq: self._on_profile_refresh_done(seq, result)
+        )
         self.pool.start(worker)
 
     def on_profile_detail_request(self, kind: str, page: int) -> None:
@@ -416,14 +451,30 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
         if not token:
             self.profile_widget.display_detail(kind, page, (False, "请先登录", {}))
             return
+        self._profile_detail_seq += 1
+        seq = self._profile_detail_seq
         worker = Worker(
             get_transcript_detail_page, token, kind, page, self.profile_widget.detail_limit,
             12.0, self.tls_insecure_checkbox.isChecked(),
         )
-        worker.signals.done.connect(lambda result: self.profile_widget.display_detail(kind, page, result))
+        self._profile_inflight[("detail", seq)] = worker
+        worker.signals.done.connect(
+            lambda result, seq=seq, kind=kind, page=page: self._on_profile_detail_done(seq, kind, page, result)
+        )
         self.pool.start(worker)
 
-    def _on_profile_refresh_done(self, result: tuple[bool, str, dict[str, Any]]) -> None:
+    def _on_profile_detail_done(
+        self, seq: int, kind: str, page: int, result: tuple[bool, str, dict[str, Any]]
+    ) -> None:
+        self._profile_inflight.pop(("detail", seq), None)
+        if seq != self._profile_detail_seq:
+            return
+        self.profile_widget.display_detail(kind, page, result)
+
+    def _on_profile_refresh_done(self, seq: int, result: tuple[bool, str, dict[str, Any]]) -> None:
+        self._profile_inflight.pop(("summary", seq), None)
+        if seq != self._profile_summary_seq:
+            return
         ok, msg, data = result
         if not ok:
             self._set_status(f"加载个人成绩失败: {msg}")

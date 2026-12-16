@@ -197,11 +197,22 @@ class ProfileWidget(QWidget):
         scroll.setWidget(container)
         layout.addWidget(scroll)
 
+    def clear_data(self) -> None:
+        for label in (
+            self.name_label, self.student_no_label, self.college_label,
+            self.major_label, self.class_label, self.total_score_label,
+        ):
+            label.setText("-")
+        self.radar_chart.set_data([])
+        self.score_table.setRowCount(0)
+        self._reset_detail()
+
     def _reset_detail(self, _index: int = 0) -> None:
         self._detail_pending = None
         self._detail_page = 1
         self.detail_table.setRowCount(0)
         self.detail_status.setText("选择类别后加载")
+        self.detail_kind.setEnabled(True)
         self.detail_load.setEnabled(True)
         self.detail_previous.setEnabled(False)
         self.detail_next.setEnabled(False)
