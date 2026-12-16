@@ -67,7 +67,7 @@ const CONFIG = {
     scriptMaxRuntimeMs: 60 * 1000,
     requestTimeoutMs: 15000,
     requestRetries: 1,
-    holdRecoveryMs: 10 * 60 * 1000, // 占位锁残留回收阈值：预检确证未报名且锁龄超过此值才允许回收重认领
+    holdRecoveryMs: 10 * 60 * 1000, // 已停用：结果未知的占位锁不再按锁龄回收重发
     // 报名接口
     applyUrl: "https://qcbldekt.bit.edu.cn/api/course/apply",
     // 固定的 Template ID
@@ -1628,31 +1628,18 @@ function parseSignupHoldTimestamp(value) {
     return match ? Number(match[1]) : 0;
 }
 
-// 过期占位锁回收：仅供已确证 is_apply===false 的路径（autoSignup 调用 beforePost 前已预检）调用。
-// 锁龄未超过 CONFIG.holdRecoveryMs（默认 10 分钟）时不删、防重发；超过阈值才删除旧锁，
-// 让随后 claimSignup 重新认领。宁可多等阈值，不可误重发。
+// 已有占位锁表示上次提交结果未知。无论锁龄多久、预检是否显示未报名，都不删除、不自动重发。
+// 确证成功或确证已报名的路径会另行释放。要重试必须由用户删除 BoxJS 里的该锁。
 function tryRecoverStaleSignupHold(courseId, userId, diag) {
     const key = "bit_sc_apply_hold_" + userId + "_" + courseId;
     let existing = "";
-    try { existing = $.getdata(key) || ""; } catch (_) { return false; }
-    if (!existing) return true;
-    const thresholdMs = Number(CONFIG.holdRecoveryMs) > 0 ? Number(CONFIG.holdRecoveryMs) : 10 * 60 * 1000;
-    const claimedAt = parseSignupHoldTimestamp(existing);
-    if (Date.now() - claimedAt >= thresholdMs) {
-        try {
-            if ($.setdata("", key) === false || $.getdata(key)) {
-                if (diag) diag.holdBlocked = true;
-                return false;
-            }
-        } catch (_) {
-            if (diag) diag.holdBlocked = true;
-            return false;
-        }
-        if (diag) diag.recovered = true;
-        console.log(`占位锁已过期（${Math.round((Date.now() - claimedAt) / 1000)}s），回收后重新认领: ${courseId}`);
-        return true;
+    try { existing = $.getdata(key) || ""; } catch (_) {
+        if (diag) diag.holdBlocked = true;
+        return false;
     }
+    if (!existing) return true;
     if (diag) diag.holdBlocked = true;
+    console.log(`占位锁仍在，结果未知，不自动重发: ${courseId}`);
     return false;
 }
 

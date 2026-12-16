@@ -40,7 +40,7 @@ const CONFIG = {
     preambleBudgetMs: 5 * 60 * 1000,
     batchBudgetMsPerTask: 120 * 1000,
     watchdogBufferMs: 60 * 1000,
-    holdRecoveryMs: 10 * 60 * 1000, // 占位锁残留回收阈值：预检确证未报名且锁龄超过此值才允许回收重认领
+    holdRecoveryMs: 10 * 60 * 1000, // 已停用：结果未知的占位锁不再按锁龄回收重发
     maxTotalWaitMs: 40 * 60 * 1000 // 单轮链式等待总上限（从分类时刻起算），超过的任务保留到下一轮 cron
 };
 
@@ -497,8 +497,7 @@ async function main() {
 
         const claimDiag = {};
         const result = await autoSignup(courseId, headers, (opts) => {
-            // autoSignup 仅在预检确证 is_apply===false 后才调用 beforePost，此时才允许回收过期占位锁；
-            // 回收逻辑放在 claimSignup 之外（本脚本包装层），claimSignup 本体与监控侧逐字一致不改。
+            // 预检显示未报名也不能回收占位锁。有锁就拦住，避免把结果未知的提交再发一次。
             if (opts && opts.allowRecoverStaleHold && typeof tryRecoverStaleSignupHold === "function") {
                 tryRecoverStaleSignupHold(courseId, userId, claimDiag);
             }
@@ -717,31 +716,18 @@ function parseSignupHoldTimestamp(value) {
     return match ? Number(match[1]) : 0;
 }
 
-// 过期占位锁回收：仅供已确证 is_apply===false 的路径（autoSignup 调用 beforePost 前已预检）调用。
-// 锁龄未超过 CONFIG.holdRecoveryMs（默认 10 分钟）时不删、只标记 holdBlocked 防重发；
-// 超过阈值才删除旧锁，让随后 claimSignup 重新认领。宁可多等阈值，不可误重发。
+// 已有占位锁表示上次提交结果未知。无论锁龄多久、预检是否显示未报名，都不删除、不自动重发。
+// 确证成功或确证已报名的路径会另行释放。要重试必须由用户删除 BoxJS 里的该锁。
 function tryRecoverStaleSignupHold(courseId, userId, diag) {
     const key = "bit_sc_apply_hold_" + userId + "_" + courseId;
     let existing = "";
-    try { existing = $.getdata(key) || ""; } catch (_) { return false; }
-    if (!existing) return true;
-    const thresholdMs = Number(CONFIG.holdRecoveryMs) > 0 ? Number(CONFIG.holdRecoveryMs) : 10 * 60 * 1000;
-    const claimedAt = parseSignupHoldTimestamp(existing);
-    if (Date.now() - claimedAt >= thresholdMs) {
-        try {
-            if ($.setdata("", key) === false || $.getdata(key)) {
-                if (diag) diag.holdBlocked = true;
-                return false;
-            }
-        } catch (_) {
-            if (diag) diag.holdBlocked = true;
-            return false;
-        }
-        if (diag) diag.recovered = true;
-        log(`占位锁已过期（${Math.round((Date.now() - claimedAt) / 1000)}s），回收后重新认领: ${courseId}`);
-        return true;
+    try { existing = $.getdata(key) || ""; } catch (_) {
+        if (diag) diag.holdBlocked = true;
+        return false;
     }
+    if (!existing) return true;
     if (diag) diag.holdBlocked = true;
+    log(`占位锁仍在，结果未知，不自动重发: ${courseId}`);
     return false;
 }
 
@@ -1017,7 +1003,7 @@ async function autoSignup(courseId, headers, beforePost) {
         method: "POST"
     };
 
-    // enrollment===false 已在此确认，beforePost 可据此回收过期占位锁（阈值见 tryRecoverStaleSignupHold）
+    // enrollment===false 只说明这次预检没看到报名。已有占位锁时 beforePost 不得据此重发。
     const release = beforePost && beforePost({ allowRecoverStaleHold: true });
     if (!release) return {
         success: false, skipped: true, message: "账号、队列或安全设置变化，或上次提交待核实；未发起报名"

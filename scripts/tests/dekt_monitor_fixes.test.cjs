@@ -1484,9 +1484,8 @@ test('envelope string code "401" is token expiry for POST result and detail fetc
   assert.doesNotMatch(result.notices.join('\n'), /详情待核实/);
 });
 
-// 占位锁过期回收（与报名脚本同阈值）：预检确证未报名时，过期锁被回收后重新认领报名；
-// 未过期锁仍防重发（不 POST）。装载真实 shouldSkip + claimSignup + 回收 + checkSignupList + autoSignup。
-test('stale signup hold (monitor side) is recovered after precheck confirms not enrolled; fresh hold blocks repost', async () => {
+// 占位锁表示上次提交结果未知。无论是否过期、预检是否显示未报名，都不自动重发。
+test('signup hold blocks repost even after it ages out and precheck says not enrolled', async () => {
   const loadChain = (store, posts) => {
     const scope = {
       CONFIG: {
@@ -1530,15 +1529,16 @@ test('stale signup hold (monitor side) is recovered after precheck confirms not 
   };
   const queue = JSON.stringify([{ user_id: '123', id: 7101, title: '普通标题', time: '2020-01-01 00:00:00' }]);
 
-  // 过期锁（12 分钟前认领）+ 预检确证未报名 → 回收旧锁后重新认领并 POST
+  // 过期锁 + 预检显示未报名 → 仍不 POST，锁值不变
+  const staleValue = `${FIXED_NOW - 12 * 60 * 1000}:stale`;
   const staleStore = {
     bit_sc_token: 'fixture', bit_sc_signup_list: queue, bit_sc_blacklist: '',
-    bit_sc_apply_hold_123_7101: `${FIXED_NOW - 12 * 60 * 1000}:stale`,
+    bit_sc_apply_hold_123_7101: staleValue,
   };
   const stalePosts = [];
   await loadChain(staleStore, stalePosts)('fixture', {}, '123');
-  assert.equal(stalePosts.length, 1, 'expired hold must be recovered and the repost must go through');
-  assert.equal(stalePosts[0].course_id, 7101);
+  assert.equal(stalePosts.length, 0, 'aged hold must not be recovered into a POST');
+  assert.equal(staleStore.bit_sc_apply_hold_123_7101, staleValue, 'aged hold value untouched');
 
   // 未过期锁（1 分钟前认领）→ 防重发，不 POST，锁值不变
   const freshValue = `${FIXED_NOW - 60 * 1000}:fresh`;
@@ -1709,7 +1709,7 @@ test('H2-1 terminal handled marker rebuilt on load: transient does not requeue a
   assert.doesNotMatch(result.notices.join('\n'), /待下轮复查/);
 });
 
-test('H2-2 fresh hold blocks POST without advancing water; after hold ages out next round recovers and POSTs', async () => {
+test('H2-2 hold blocks POST without advancing water, including after it ages out', async () => {
   const holdKey = 'bit_sc_apply_hold_123_9802';
   const row = courseRow(9802, { title: '鲜锁活动', surplus: 3 });
   const autoSignupImpl = async (id, signedUp, token, headers, beforePost) => {
@@ -1743,8 +1743,9 @@ test('H2-2 fresh hold blocks POST without advancing water; after hold ages out n
     autoSignupImpl,
     nowMs: FIXED_NOW + 11 * 60 * 1000,
   });
-  assert.deepEqual(round2.signedUp, [9802], 'aged-out hold is recovered and POST goes through next round');
-  assert.equal(JSON.parse(round2.store.bit_sc_cache)['1'][2], 9802);
+  assert.deepEqual(round2.signedUp, [], 'aged-out hold must still block POST');
+  assert.equal(round2.store[holdKey], `${FIXED_NOW - 60000}:fresh`, 'aged hold is not deleted');
+  assert.ok(JSON.parse(round2.store.bit_sc_cache)['1'][2] < 9802, 'blocked retry must not advance water');
 });
 
 test('H2-2 enrollment unknown (skipped, enrollment===null) enters pending without advancing water', async () => {

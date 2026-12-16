@@ -1287,7 +1287,7 @@ test('shouldSkip structural terminal vs transient, renamed-clean title passes, s
   }
 });
 
-test('scenario S-A: hold within threshold notifies and retains, past threshold (incl. legacy/JSON locks) recovers and posts, already-enrolled clears hold', async () => {
+test('scenario S-A: any existing hold blocks repost, already-enrolled clears hold', async () => {
   async function runOnce(id, holdValue, statusFn) {
     const clock = createVirtualClock(START_MS);
     const store = baseStore([{ id, title: '待核实活动', time: '0' }]);
@@ -1312,24 +1312,16 @@ test('scenario S-A: hold within threshold notifies and retains, past threshold (
     assert.ok(notices.some((n) => n.includes('请先到我的活动确认') && n.includes('bit_sc_apply_hold_123_991')), `hold notice body: ${notices.join(' | ')}`);
   }
 
-  // 超过阈值（11 分钟前）→ 回收旧锁重新认领并成功 POST，锁被释放清空
-  {
-    const { store, calls } = await runOnce(992, `${START_MS - 11 * 60 * 1000}:abc`);
-    assert.deepEqual(calls.post.map((p) => p.id), [992], 'past-threshold hold recovered and posted');
-    assert.deepEqual(JSON.parse(store.bit_sc_signup_list), []);
-    assert.equal(store['bit_sc_apply_hold_123_992'], '', 'recovered-then-released hold cleared on success');
-  }
-
-  // JSON 锁值（兼容新旧格式探索）过期同样可回收
-  {
-    const { calls } = await runOnce(993, JSON.stringify({ t: START_MS - 11 * 60 * 1000 }));
-    assert.deepEqual(calls.post.map((p) => p.id), [993], 'expired JSON hold recovered');
-  }
-
-  // 无时间戳的纯文本旧锁视为最旧、可回收
-  {
-    const { calls } = await runOnce(994, 'legacy-lock');
-    assert.deepEqual(calls.post.map((p) => p.id), [994], 'timestamp-less legacy hold treated as oldest and recovered');
+  // 超过旧阈值、JSON 锁、无时间戳旧锁都不再回收重发
+  for (const [id, holdValue] of [
+    [992, `${START_MS - 11 * 60 * 1000}:abc`],
+    [993, JSON.stringify({ t: START_MS - 11 * 60 * 1000 })],
+    [994, 'legacy-lock'],
+  ]) {
+    const { store, calls } = await runOnce(id, holdValue);
+    assert.deepEqual(calls.post, [], `hold ${holdValue} must not be recovered into a POST`);
+    assert.deepEqual(idsOf(JSON.parse(store.bit_sc_signup_list)), [id], 'task retained');
+    assert.equal(store[`bit_sc_apply_hold_123_${id}`], holdValue, 'unknown-result hold is never auto-deleted');
   }
 
   // is_apply=true 确证本人已报名 → 行移出且顺手清掉自己的占位锁，不发 POST
