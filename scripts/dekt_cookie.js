@@ -96,37 +96,71 @@ async function getCookie() {
         const oldToken = $.getdata(CONFIG.tokenKey);
         const parsedUserId = deriveUserId(auth);
         
+        const cacheKey = "bit_sc_gist_synced_settings";
+        const pendingKey = "bit_sc_gist_token_pending";
         if (oldToken !== auth) {
-            // 检查 Gist 上的 Token
-            const gistResult = await getGist();
-            const gistToken = gistResult && gistResult.ok && gistResult.data ? gistResult.data.token : null;
-            if (gistResult && gistResult.failed) {
-                notify($.name, "获取 Gist 失败", gistResult.message || "无法获取远端数据，请检查配置或网络", { force: true });
-            }
-
-            if (gistToken === auth) {
-                // Token 与 Gist 一致，仅更新本地
-                $.setdata(auth, CONFIG.tokenKey);
-                if (parsedUserId) $.setdata(parsedUserId, CONFIG.userIdKey);
-                log(`Token与Gist一致，更新本地缓存，不发送通知`);
-            } else {
-                // Token 不一致，更新本地和 Gist
-                $.setdata(auth, CONFIG.tokenKey);
-                if (parsedUserId) $.setdata(parsedUserId, CONFIG.userIdKey);
-                
-                // 同步到 Gist
-                const gistOk = await updateGist(auth, parsedUserId);
-                if (!gistOk) {
-                    notify($.name, "Gist 同步失败", "Token 未能同步到 GitHub Gist，请查看日志", { force: true });
-                }
-                log(`Token 已更新`);
-            }
-        } else {
-            if (isDebug) log(`Token 未变化，跳过通知`);
+            $.setdata(auth, CONFIG.tokenKey);
+            if (parsedUserId) $.setdata(parsedUserId, CONFIG.userIdKey);
+            $.setdata("1", pendingKey);
         }
-    } else {
-        if (isDebug) log(`缺少必要Header，跳过`);
+        const gistId = $.getdata(CONFIG.gistIdKey);
+        if (!gistId || !$.getdata(CONFIG.githubTokenKey)) {
+            if (oldToken !== auth) notify($.name, "Gist 配置缺失", "本地 Token 已更新，请检查 BoxJS 的 Gist 配置");
+            return;
+        }
+        const boxjs = gistBoxjs();
+        const snapshot = JSON.stringify([gistId, $.getdata(CONFIG.gistFileNameKey), boxjs]);
+        const tokenChanged = oldToken !== auth || $.getdata(pendingKey) === "1";
+        if (!tokenChanged && $.getdata(cacheKey) === snapshot) return;
+        const remote = await getGist();
+        if (!remote.ok) {
+            if (oldToken !== auth) notify($.name, "获取 Gist 失败", "本地 Token 已更新，下次重试");
+            log("Gist 读取失败，保留远端内容，下次重试");
+            return;
+        }
+        if ($.getdata(CONFIG.tokenKey) !== auth) return;
+        const data = remote.data || {};
+        if (tokenChanged || !data.token) {
+            data.token = auth;
+            data.user_id = parsedUserId || null;
+        }
+        if (!data.social_jsessionid) data.social_jsessionid = $.getdata(CONFIG.socialJsessionidKey) || null;
+        const ok = await updateGist(data, boxjs);
+        if (ok && $.getdata(CONFIG.tokenKey) === auth) {
+            $.setdata(snapshot, cacheKey);
+            $.setdata("", pendingKey);
+        } else if (!ok) {
+            if (oldToken !== auth) notify($.name, "Gist 同步失败", "本地 Token 已更新，下次重试");
+            log("Gist 写入失败，下次重试");
+        }
+    } else if (isDebug) log("缺少必要Header，跳过");
+}
+
+function readBoxjsSettings() {
+    const settings = {};
+    for (const name of [
+        "blacklist", "blacklist_keywords", "blacklist_body_keywords", "blacklist_place_keywords",
+        "min_score", "auto_blacklist_categories", "pickup_mode", "filter_college", "filter_grade",
+        "filter_type", "auto_sign_all", "debug", "notify_no_update", "random_delay"
+    ]) {
+        const key = "bit_sc_" + name;
+        const value = $.getdata(key);
+        if (value != null) settings[key] = value;
     }
+    return settings;
+}
+
+function gistBoxjs() {
+    const boxjs = {};
+    for (const [key, value] of Object.entries(readBoxjsSettings())) {
+        boxjs[key.slice("bit_sc_".length)] = value;
+    }
+    // 保持原有队列字段和短键名，兼容已有读取端。
+    for (const name of ["signup_list", "runtime_sign_ids"]) {
+        const value = $.getdata("bit_sc_" + name);
+        if (value != null) boxjs[name] = value;
+    }
+    return boxjs;
 }
 
 // 仅同步 JSESSIONID 到 Gist（不更新 Token）
@@ -150,73 +184,8 @@ async function syncToGist() {
     }
     const existingData = gistResult && gistResult.ok && gistResult.data ? gistResult.data : {};
 
-    // 合并 social_jsessionid
     existingData.social_jsessionid = jsessionId;
-    existingData.updated_at = new Date().toISOString();
-
-    // 读取 BoxJS 配置
-    const boxjsConfig = {
-        blacklist: $.getdata("bit_sc_blacklist"),
-        blacklist_keywords: $.getdata("bit_sc_blacklist_keywords"),
-        blacklist_body_keywords: $.getdata("bit_sc_blacklist_body_keywords"),
-        blacklist_place_keywords: $.getdata("bit_sc_blacklist_place_keywords"),
-        signup_list: $.getdata("bit_sc_signup_list"),
-        pickup_mode: $.getdata("bit_sc_pickup_mode"),
-        filter_college: $.getdata("bit_sc_filter_college"),
-        filter_grade: $.getdata("bit_sc_filter_grade"),
-        filter_type: $.getdata("bit_sc_filter_type"),
-        auto_sign_all: $.getdata("bit_sc_auto_sign_all"),
-        runtime_sign_ids: $.getdata("bit_sc_runtime_sign_ids")
-    };
-
-    const content = JSON.stringify({
-        token: existingData.token || null,
-        user_id: existingData.user_id || null,
-        social_jsessionid: jsessionId,
-        updated_at: existingData.updated_at,
-        boxjs: boxjsConfig
-    }, null, 2);
-
-    const url = `https://api.github.com/gists/${gistId}`;
-    const headers_req = {
-        "Authorization": `token ${githubToken}`,
-        "User-Agent": "BIT-DEKT-Script",
-        "Accept": "application/vnd.github.v3+json",
-        "Content-Type": "application/json"
-    };
-    const body = JSON.stringify({
-        files: {
-            [filename]: { content: content }
-        }
-    });
-
-    const myRequest = {
-        url, method: "PATCH",
-        headers: headers_req,
-        body: body
-    };
-
-    return new Promise((resolve) => {
-        if ($.isQuanX) {
-            $task.fetch(myRequest).then(
-                response => {
-                    if (response.statusCode >= 200 && response.statusCode < 300) {
-                        log(`[社会实践] JSESSIONID 同步到 Gist 成功`);
-                        resolve(true);
-                    } else {
-                        log(`[社会实践] JSESSIONID 同步到 Gist 失败: ${response.statusCode}`);
-                        resolve(false);
-                    }
-                },
-                reason => {
-                    log(`[社会实践] JSESSIONID 同步到 Gist 出错: ${reason.error}`);
-                    resolve(false);
-                }
-            );
-        } else {
-            resolve(false);
-        }
-    });
+    return updateGist(existingData, gistBoxjs());
 }
 
 async function getGist() {
@@ -249,8 +218,10 @@ async function getGist() {
                     if (response.statusCode === 200) {
                         try {
                             const body = JSON.parse(response.body);
-                            if (body.files && body.files[filename]) {
+                            if (!body.files || typeof body.files !== "object" || Array.isArray(body.files)) throw new Error("无效文件列表");
+                            if (body.files[filename]) {
                                 const content = JSON.parse(body.files[filename].content);
+                                if (!content || typeof content !== "object" || Array.isArray(content)) throw new Error("无效备份内容");
                                 resolve({ ok: true, data: content });
                             } else {
                                 resolve({ ok: true, data: null });
@@ -274,7 +245,7 @@ async function getGist() {
     });
 }
 
-async function updateGist(token, userId) {
+async function updateGist(existingData, boxjs) {
     const githubToken = $.getdata(CONFIG.githubTokenKey);
     const gistId = $.getdata(CONFIG.gistIdKey);
     const filename = $.getdata(CONFIG.gistFileNameKey) || "bit_cookies.json";
@@ -285,30 +256,10 @@ async function updateGist(token, userId) {
         return false;
     }
 
-    // 读取BoxJS相关配置项
-    const boxjsConfig = {
-        blacklist: $.getdata("bit_sc_blacklist"),
-        blacklist_keywords: $.getdata("bit_sc_blacklist_keywords"),
-        blacklist_body_keywords: $.getdata("bit_sc_blacklist_body_keywords"),
-        blacklist_place_keywords: $.getdata("bit_sc_blacklist_place_keywords"),
-        signup_list: $.getdata("bit_sc_signup_list"),
-        pickup_mode: $.getdata("bit_sc_pickup_mode"),
-        filter_college: $.getdata("bit_sc_filter_college"),
-        filter_grade: $.getdata("bit_sc_filter_grade"),
-        filter_type: $.getdata("bit_sc_filter_type"),
-        auto_sign_all: $.getdata("bit_sc_auto_sign_all"),
-        runtime_sign_ids: $.getdata("bit_sc_runtime_sign_ids")
-    };
-
-    // 保留已有的 social_jsessionid（如果存在）
-    const existingJsessionId = $.getdata(CONFIG.socialJsessionidKey);
-
     const content = JSON.stringify({
-        token: token,
-        user_id: userId || null,
-        social_jsessionid: existingJsessionId || null,
+        ...existingData,
         updated_at: new Date().toISOString(),
-        boxjs: boxjsConfig
+        boxjs: { ...existingData.boxjs, ...boxjs }
     }, null, 2);
 
     const url = `https://api.github.com/gists/${gistId}`;
@@ -343,7 +294,7 @@ async function updateGist(token, userId) {
                         console.log(`[${$.name}] Gist 同步成功`);
                         resolve(true);
                     } else {
-                        console.log(`[${$.name}] Gist 同步失败: ${response.body}`);
+                        console.log(`[${$.name}] Gist 同步失败: ${response.statusCode}`);
                         resolve(false);
                     }
                 },

@@ -331,7 +331,7 @@ test('second blank run does not cancel a different last signup', async () => {
 // --- dekt_cookie.js syncToGist Gist 读取失败守卫（U4） ---
 const COOKIE_SOURCE = fs.readFileSync(path.join(__dirname, '../dekt_cookie.js'), 'utf8');
 
-async function runCookie(store, gistGetResponse) {
+async function runCookie(store, gistGetResponse, request, patchStatus = 200) {
   const fetches = [], logs = [];
   let resolveDone;
   const done = new Promise((resolve) => { resolveDone = resolve; });
@@ -343,7 +343,7 @@ async function runCookie(store, gistGetResponse) {
       valueForKey: (key) => store[key],
       setValueForKey: (value, key) => { store[key] = value; return true; },
     },
-    $request: {
+    $request: request || {
       url: 'https://xsshsj.bit.edu.cn/some/path',
       headers: { Cookie: 'JSESSIONID=new-session' },
     },
@@ -353,7 +353,7 @@ async function runCookie(store, gistGetResponse) {
       async fetch(req) {
         fetches.push(req);
         if (req.method === 'GET') return gistGetResponse;
-        if (req.method === 'PATCH') return { statusCode: 200, body: '{}' };
+        if (req.method === 'PATCH') return { statusCode: patchStatus, body: '{}' };
         throw new Error('unmocked fetch: ' + req.method);
       },
     },
@@ -388,4 +388,24 @@ test('cookie syncToGist still syncs when gist file is missing (U4)', async () =>
   assert.deepEqual(fetches.map((f) => f.method), ['GET', 'PATCH']);
   const patched = JSON.parse(JSON.parse(fetches[1].body).files['bit_cookies.json'].content);
   assert.equal(patched.social_jsessionid, 'new-session');
+});
+
+test('same token syncs changed settings, retries failures and skips identical snapshots', async () => {
+  const store = { ...cookieStore(), bit_sc_blacklist_keywords: '讲座', bit_sc_min_score: '4',
+    bit_sc_auto_blacklist_categories: '1,3', bit_sc_unenroll_course_id: '123' };
+  const request = { url: 'https://qcbldekt.bit.edu.cn/api/user/info',
+    headers: { Authorization: 'fixture', Referer: 'fixture' } };
+  const content = JSON.stringify({ token: 'remote', extra: 42, boxjs: { other: true } });
+  const get = { statusCode: 200, body: JSON.stringify({ files: { 'bit_cookies.json': { content } } }) };
+  const run = async (status = 200) => (await runCookie(store, get, request, status)).fetches;
+  const payload = calls => JSON.parse(JSON.parse(calls[1].body).files['bit_cookies.json'].content);
+  const first = payload(await run());
+  assert.equal(first.token, 'remote');
+  assert.equal(first.extra, 42);
+  assert.deepEqual(first.boxjs, { other: true, blacklist_keywords: '讲座', min_score: '4', auto_blacklist_categories: '1,3' });
+  assert.equal((await run()).length, 0);
+  store.bit_sc_blacklist_keywords = '';
+  assert.equal(payload(await run(503)).boxjs.blacklist_keywords, '');
+  assert.equal(payload(await run()).boxjs.blacklist_keywords, '');
+  assert.equal((await run()).length, 0);
 });
