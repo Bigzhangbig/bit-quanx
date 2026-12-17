@@ -65,7 +65,7 @@ const CONFIG = {
         2: "进行中",
         3: "已结束"
     },
-    scriptMaxRuntimeMs: 60 * 1000,
+    scriptMaxRuntimeMs: 90000, // 整轮上限 90 秒
     requestTimeoutMs: 15000,
     requestRetries: 1,
     holdRecoveryMs: 10 * 60 * 1000, // 已停用：结果未知的占位锁不再按锁龄回收重发
@@ -79,6 +79,10 @@ const CONFIG = {
 (async () => {
     let watchdogTimer = null;
     try {
+        if (CONFIG.scriptMaxRuntimeMs <= 0) {
+            await checkCourses();
+            return;
+        }
         await Promise.race([
             checkCourses(),
             new Promise((_, reject) => {
@@ -115,10 +119,10 @@ const CONFIG = {
 async function checkCourses() {
     const checkStartMs = Date.now();
     // 看门狗预算：deadline 供 httpRequestWithRetry 在每次请求前检查/收缩超时；checkCourses 内各循环点主动检查提前收尾
-    const maxRuntimeMs = Number(CONFIG.scriptMaxRuntimeMs) || 60 * 1000;
-    const deadlineMs = checkStartMs + maxRuntimeMs;
+    const maxRuntimeMs = Number(CONFIG.scriptMaxRuntimeMs);
+    const deadlineMs = maxRuntimeMs > 0 ? checkStartMs + maxRuntimeMs : null;
     CONFIG._deadlineMs = deadlineMs;
-    function budgetLeftMs() { return deadlineMs - Date.now(); }
+    function budgetLeftMs() { return deadlineMs === null ? Infinity : deadlineMs - Date.now(); }
     function overBudget() { return budgetLeftMs() <= 2000; }
     // 看门狗收尾状态须在任何可能挂死的请求（getUserId/checkSignupList）之前就绪：
     // _flushProgress 落盘已推进进度并发送已累积的新课通知（发送后清空防重发），返回未处理栏目名

@@ -65,7 +65,7 @@ async function runCheckCourses({ store = {}, httpGet, nowMs = FIXED_NOW, config 
     blacklistPlaceKeywordsKey: 'bit_sc_blacklist_place_keywords',
     unverifiedKey: 'bit_sc_unverified',
     categories: [{ id: 1, name: '理想信念' }], statusMap: { 1: '未开始', 2: '进行中' },
-    requestTimeoutMs: 50, scriptMaxRuntimeMs: 60 * 1000,
+    requestTimeoutMs: 50, scriptMaxRuntimeMs: 90 * 1000,
     ...config,
   };
   const scope = {
@@ -662,7 +662,8 @@ test('total=0 with a full first page keeps paging until a short page', async () 
   assert.deepEqual(JSON.parse(result.store.bit_sc_cache), { 1: { 1: 9100, 2: 9121 } });
 });
 
-test('budget exhaustion persists finished categories and lists unprocessed categories', async () => {
+for (const limited of [false, true]) {
+test(limited ? 'default budget saves partial progress at 90 seconds' : 'default monitor finishes all categories after 72 seconds', async () => {
   const clock = createMutableClock(FIXED_NOW);
   const fetchedCats = [];
   const result = await runCheckCourses({
@@ -672,7 +673,7 @@ test('budget exhaustion persists finished categories and lists unprocessed categ
       categories: [
         { id: 1, name: '栏目一' }, { id: 2, name: '栏目二' }, { id: 3, name: '栏目三' },
       ],
-      scriptMaxRuntimeMs: 60000,
+      scriptMaxRuntimeMs: Number(monitor.match(/scriptMaxRuntimeMs: (\d+),/)?.[1]),
     },
     httpGet: async (url) => {
       // S3 入列前详情核验会拉 /info/<id>：详情不计入列表请求的时钟推进（预算按列表请求校准），返回正常详情
@@ -683,7 +684,7 @@ test('budget exhaustion persists finished categories and lists unprocessed categ
       const u = new URL(url);
       const cat = Number(u.searchParams.get('transcript_index_id'));
       fetchedCats.push(cat);
-      clock.advance(25000);
+      clock.advance(limited ? 30000 : 12000);
       const status = Number(u.searchParams.get('sign_status'));
       if (status === 2) return { code: 200, data: { total: 0, items: [] } };
       return {
@@ -697,7 +698,14 @@ test('budget exhaustion persists finished categories and lists unprocessed categ
   });
   const cache = JSON.parse(result.store.bit_sc_cache);
   assert.equal(cache['1'][1], 10001, 'finished category 1 water persisted per-category');
-  // 每次列表请求推进 25s：栏目二 status=1 的请求发出后预算耗尽，其课程在本轮未处理，该状态水位不推进
+  if (!limited) {
+    assert.deepEqual(fetchedCats, [1, 1, 2, 2, 3, 3]);
+    assert.equal(cache['2'][1], 20001);
+    assert.equal(cache['3'][1], 30001);
+    assert.doesNotMatch(result.notices.join(''), /预算用尽|监控超时/);
+    return;
+  }
+  // 每次列表请求推进 30s：栏目二 status=1 的请求发出后预算耗尽，其课程在本轮未处理，该状态水位不推进
   assert.equal(cache['2'][1], 2000, 'interrupted category status water not advanced');
   assert.equal(cache['2'][2], 2000, 'unstarted status water not advanced');
   assert.equal(typeof cache['3'] === 'object' ? cache['3'][1] : cache['3'], 3000, 'unreached category 3 untouched');
@@ -707,6 +715,8 @@ test('budget exhaustion persists finished categories and lists unprocessed categ
   assert.match(result.notices.join('\n'), /栏目三/);
   assert.match(result.notices.join('\n'), /栏目1新课/, 'accumulated new-course notice still sent');
 });
+
+}
 
 test('POST HTTP 422 releases the hold and reports business rejection with status and backend message', async () => {
   let released = 0;
@@ -1134,7 +1144,7 @@ test('watchdog firing mid-category flushes saved progress and names unprocessed 
     Date: Clock,
     console: { log() {}, error() {} },
     setTimeout(fn, ms) {
-      if (ms >= 60000) { watchdogFn = fn; return 1; }
+      if (ms === 90000) { watchdogFn = fn; return 1; }
       queueMicrotask(() => { now += ms; fn(); });
       return 2;
     },
@@ -1598,7 +1608,7 @@ test('H1 watchdog during in-flight detail (status2 desc [9502,9501]) does not ad
     Date: Clock,
     console: { log() {}, error() {} },
     setTimeout(fn, ms) {
-      if (ms >= 60000) { watchdogFn = fn; return 1; }
+      if (ms === 90000) { watchdogFn = fn; return 1; }
       queueMicrotask(() => { now += ms; fn(); });
       return 2;
     },
