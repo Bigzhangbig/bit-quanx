@@ -2,7 +2,7 @@
  * 脚本名称：北理工第二课堂签到
  * 作者：Gemini for User
  * 描述：自动检查已报名课程并进行签到/签退。
- * 注意：签到/签退功能当前已默认禁用（CONFIG.enableSignIn = false），等待新版接口抓包验证后再开启。
+ * 默认只处理 BoxJS 指定的活动 ID，开启全部签到后也处理列表中的活动。
  *
  * [task_local]
  * # 签到脚本 (默认关闭，需手动运行或开启)
@@ -59,7 +59,7 @@ function log(...args) {
 }
 
 const CONFIG = {
-    enableSignIn: false, // 总开关：新版签到接口验证前先禁用，恢复时改为 true
+    enableSignIn: true, // 签到和签退总开关
     tokenKey: "bit_sc_token",
     autoSignAllKey: "bit_sc_auto_sign_all",
     runtimeIdsKey: "bit_sc_runtime_sign_ids",
@@ -110,7 +110,7 @@ main().finally(() => $.done());
 
 async function main() {
     if (!CONFIG.enableSignIn) {
-        log("⏸ 签到/签退功能已暂时禁用（等待新接口抓包验证），本次未发起任何请求。");
+        log("⏸ 签到/签退功能已暂时禁用，本次未发起任何请求。");
         return;
     }
     try {
@@ -262,8 +262,7 @@ async function handleCourseList(courses, headers, autoSignAll) {
             const safeTitle = course.course_title || course.title || info.course_title || String(cid);
             showCourseLog(cid, safeTitle, info, meta);
             if (autoSignAll) {
-                await trySign(cid, info, headers, '签到', safeTitle);
-                await trySign(cid, info, headers, '签退', safeTitle);
+                await trySign(cid, info, headers, safeTitle);
             }
         }
     }
@@ -283,8 +282,7 @@ async function handleTargetIds(targetIds, headers) {
         if (meta && meta.completionType === 'time') {
             const safeTitle = await resolveCourseTitle(tId, info, headers);
             showCourseLog(tId, safeTitle, info, meta);
-            await trySign(tId, info, headers, '签到', safeTitle, { skipDelay });
-            await trySign(tId, info, headers, '签退', safeTitle, { skipDelay });
+            await trySign(tId, info, headers, safeTitle, { skipDelay });
         }
     }
 }
@@ -301,7 +299,7 @@ function showCourseLog(courseId, title, info, meta) {
 }
 
 // ====== 签到/签退尝试 ======
-async function trySign(courseId, info, headers, typeStr, courseTitle, options = {}) {
+async function trySign(courseId, info, headers, courseTitle, options = {}) {
     maybeEnableNotifyIfInWindow(info);
     const inSignIn = isInWindow(info, 'signIn');
     const inSignOut = isInWindow(info, 'signOut');
@@ -309,10 +307,10 @@ async function trySign(courseId, info, headers, typeStr, courseTitle, options = 
         // 同时处于签到和签退窗口，优先签到
         notify($.name, `处于签到和签退窗口，默认签到`, `${courseTitle}`);
         await executeSign(courseId, info, headers, '签到', courseTitle, options);
-    } else if (typeStr === '签到' && inSignIn) {
+    } else if (inSignIn) {
         notify($.name, `处于签到窗口`, `${courseTitle}`);
         await executeSign(courseId, info, headers, '签到', courseTitle, options);
-    } else if (typeStr === '签退' && inSignOut) {
+    } else if (inSignOut) {
         notify($.name, `处于签退窗口`, `${courseTitle}`);
         await executeSign(courseId, info, headers, '签退', courseTitle, options);
     }
