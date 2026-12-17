@@ -1715,3 +1715,26 @@ test('header cron aligns with task.json; CONFIG urls use checked endpoints', () 
   assert.ok(!signup.includes('transcript/checkIn/info'), 'no evidence-free checkIn info endpoint');
   assert.ok(!signup.includes('burstSignup'), 'no burst path reintroduced');
 });
+
+for (const clearTimeout of [undefined, () => {}, () => { throw Error('unsupported'); }]) {
+  test('356s wait survives stale watchdog with clearTimeout=' + String(clearTimeout), async () => {
+    const clock = createVirtualClock(START_MS);
+    const store = baseStore([{ id: 1502, title: '等待报名', time: '2026-12-15 12:05:56' }]);
+    const { httpGet, httpPost, calls } = createHttpMocks({ clock });
+    let finished = 0;
+    const scope = unitScope({
+      Date: clock.FakeDate, setTimeout: clock.setTimeout, clearTimeout,
+      httpGet, httpPost, getUserIdFromApi: async () => '123',
+      finishOnce: () => { finished++; },
+      $: { name: 'fixture', getdata: k => store[k], setdata: (v, k) => { store[k] = v; }, msg() {} },
+    });
+    loadSignup(scope);
+    const run = vm.runInNewContext(slice(signup, '(async () => {', '\n})();') + '\n})();', scope);
+    run.catch(() => {});
+    await clock.runUntilIdle();
+    await run;
+    assert.deepEqual(calls.post.map(p => [p.id, p.at - START_MS]), [[1502, 356000]]);
+    assert.equal(finished, 1);
+    assert.ok(!scope.CONFIG._watchdogFired);
+  });
+}

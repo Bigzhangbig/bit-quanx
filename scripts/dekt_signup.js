@@ -93,10 +93,18 @@ function normalizeAuthToken(token) {
     const scriptStartedAt = Date.now();
     let watchdogTimer = null;
     let watchdogReject = null;
+    // 部分宿主无法取消旧定时器，只有最新一代回调可以终止报名。
+    let watchdogGeneration = 0;
+    function cancelTimer(timer) {
+        if (timer === null || typeof clearTimeout !== "function") return;
+        try { clearTimeout(timer); } catch (e) { log("看门狗取消失败，旧回调已失效: " + e); }
+    }
     function armWatchdog(ms) {
-        if (watchdogTimer !== null) clearTimeout(watchdogTimer);
+        const previous = watchdogTimer;
+        const generation = watchdogGeneration + 1;
         const delay = Math.max(1, Number(ms) || 0);
         watchdogTimer = setTimeout(() => {
+            if (generation !== watchdogGeneration) return;
             CONFIG.writesStopped = true;
             CONFIG._watchdogFired = true;
             try {
@@ -108,6 +116,8 @@ function normalizeAuthToken(token) {
                 rej(new Error(`脚本执行超时（>${Math.round(delay / 1000)}s），看门狗已强制结束本轮`));
             }
         }, delay);
+        watchdogGeneration = generation;
+        cancelTimer(previous);
         return delay;
     }
     CONFIG._scheduleWatchdog = armWatchdog;
@@ -133,7 +143,8 @@ function normalizeAuthToken(token) {
             $.msg($.name, "❌ 脚本异常", String(e), { "open-url": openUrl });
         }
     } finally {
-        if (watchdogTimer !== null) clearTimeout(watchdogTimer);
+        watchdogGeneration++;
+        cancelTimer(watchdogTimer);
         CONFIG._scheduleWatchdog = null;
         finishOnce();
     }
@@ -380,7 +391,7 @@ async function main() {
     let userId = "";
     try {
         if (typeof CONFIG._scheduleWatchdog === "function") {
-            try { CONFIG._scheduleWatchdog(CONFIG.preambleBudgetMs || 5 * 60 * 1000); } catch (_) {}
+            CONFIG._scheduleWatchdog(CONFIG.preambleBudgetMs || 5 * 60 * 1000);
         }
         userId = await getUserIdFromApi(headers);
     } catch (e) {
@@ -669,7 +680,8 @@ async function main() {
     const runDeadlineMs = Math.min(computedDeadlineMs, totalCapMs);
     CONFIG.runDeadlineMs = runDeadlineMs;
     if (typeof CONFIG._scheduleWatchdog === "function") {
-        try { CONFIG._scheduleWatchdog(runDeadlineMs - Date.now()); } catch (_) {}
+        const delay = CONFIG._scheduleWatchdog(runDeadlineMs - Date.now());
+        log(`看门狗已重设，距超时 ${Math.round(delay / 1000)} 秒`);
     }
     let timedOut = false;
     const pastDeadline = () => Date.now() > runDeadlineMs;
@@ -782,7 +794,7 @@ async function getMyCourses(headers) {
     for (let page = 1; page <= maxPages; page++) {
         // 前置每页续期看门狗：分页累计耗时可超过初始 preambleBudgetMs，续期后分类 deadline 再统一重设
         if (typeof CONFIG._scheduleWatchdog === "function") {
-            try { CONFIG._scheduleWatchdog(CONFIG.preambleBudgetMs || 5 * 60 * 1000); } catch (_) {}
+            CONFIG._scheduleWatchdog(CONFIG.preambleBudgetMs || 5 * 60 * 1000);
         }
         let res;
         try {
