@@ -19,6 +19,7 @@ const CONFIG = {
     // listUrl: "https://qcbldekt.bit.edu.cn/api/transcript/course/signIn/list?page=1&limit=20&type=1",
     listUrl: "https://qcbldekt.bit.edu.cn/api/course/list/my?page=1&limit=20",
     infoUrl: "https://qcbldekt.bit.edu.cn/api/transcript/checkIn/info",
+    // 现场签到码使用 /event/，活动详情的 course_qrcode 返回的是 /second/。
     qrBaseUrl: "https://qcbldekt.bit.edu.cn/qrcode/event/?course_id=",
     saveDir: path.join(__dirname, 'qrcodes'),
     categories: [

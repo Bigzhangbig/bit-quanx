@@ -37,6 +37,7 @@ const CONFIG = {
     courseInfoUrlRest: "https://qcbldekt.bit.edu.cn/api/course/info/",
     // 我的课程列表：使用新路径（旧路径保留在代码兜底处理中）
     myCourseListUrl: "https://qcbldekt.bit.edu.cn/api/course/list/my?page=1&limit=200",
+    // 现场签到码使用 /event/，活动详情的 course_qrcode 返回的是 /second/。
     qrBaseUrl: "https://qcbldekt.bit.edu.cn/qrcode/event/?course_id=",
     categories: [
         { id: 1, name: "理想信念" },
