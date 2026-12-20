@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from html import escape
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -44,6 +46,33 @@ from .calendar_utils import (
 from .constants import CATEGORIES, SIGN_ACTIONS_ENABLED, SIGN_DISABLED_MESSAGE
 from .ics_exporter import export_events_to_ics_file
 from .worker import Worker
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M")
+
+
+def _parse_upstream_time(value: object) -> datetime | None:
+    """解析上游的北京时间字符串，格式不对返回 None。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    for fmt in _TIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=_SHANGHAI)
+        except ValueError:
+            continue
+    return None
+
+
+def _within_sign_window(info: object) -> bool:
+    """是否落在签到时间窗内。上游没给窗口信息时放行，交给上游判定。"""
+    if not isinstance(info, dict):
+        return True
+    start = _parse_upstream_time(info.get("sign_in_start_time"))
+    end = _parse_upstream_time(info.get("sign_in_end_time"))
+    if start is None or end is None:
+        return True
+    return start <= datetime.now(_SHANGHAI) <= end
 
 
 class CalendarMixin:
@@ -217,8 +246,20 @@ class CalendarMixin:
 
     def on_calendar_checkin(self: Any, course_id: int) -> None:
         """日历打卡（签到/签退）。"""
-        QMessageBox.information(self, "提示", SIGN_DISABLED_MESSAGE)
-        return
+        if not SIGN_ACTIONS_ENABLED:
+            QMessageBox.information(self, "提示", SIGN_DISABLED_MESSAGE)
+            return
+
+        token = self.token_input.text().strip()
+        if not token:
+            QMessageBox.warning(self, "提示", "Token 为空")
+            return
+
+        self._set_status(f"正在打卡活动 {course_id}...")
+        insecure = self.tls_insecure_checkbox.isChecked()
+        worker = Worker(self._do_checkin, token, course_id, insecure)
+        worker.signals.done.connect(self._on_calendar_checkin_done)
+        self.pool.start(worker)
 
     def _do_checkin(self: Any, token: str, course_id: int, insecure: bool) -> tuple[bool, str, dict]:
         """执行打卡。"""
@@ -228,6 +269,9 @@ class CalendarMixin:
         ok, msg, checkin_info = get_checkin_info(token, course_id, 12.0, insecure)
         if not ok:
             return False, f"获取打卡信息失败: {msg}", {}
+
+        if not _within_sign_window(checkin_info):
+            return False, "当前不在签到时间窗口", checkin_info
 
         # 获取打卡地点
         addresses = checkin_info.get("sign_in_address", [])
