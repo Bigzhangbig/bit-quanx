@@ -10,7 +10,7 @@ from typing import Any
 import certifi
 import httpx
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen, QPixmap
-from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -220,6 +220,9 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
 
         self._build_ui()
         self._append_log("界面初始化完成")
+        if self.config.github_token.strip() and self.config.gist_id.strip():
+            self._append_log("启动自动从 Gist 获取最新 Token")
+            QTimer.singleShot(0, self.on_pull_gist)
 
     def _build_ui(self) -> None:
         root = QWidget()

@@ -195,6 +195,43 @@ class ImageMixin:
 
     # --- 地图预览 ---
 
+    @staticmethod
+    def _out_of_china(lat: float, lon: float) -> bool:
+        return not (72.004 <= lon <= 137.8347 and 0.8293 <= lat <= 55.8271)
+
+    @classmethod
+    def _gcj02_to_wgs84(cls, lat: float, lon: float) -> tuple[float, float]:
+        """将 GCJ-02（腾讯/高德/微信小程序）坐标近似转换为 WGS-84（OpenStreetMap）坐标。"""
+        if cls._out_of_china(lat, lon):
+            return lat, lon
+        pi = math.pi
+        a = 6378245.0
+        ee = 0.00669342162296594323
+
+        def _transform_lat(x: float, y: float) -> float:
+            ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * math.sqrt(abs(x))
+            ret += (20.0 * math.sin(6.0 * x * pi) + 20.0 * math.sin(2.0 * x * pi)) * 2.0 / 3.0
+            ret += (20.0 * math.sin(y * pi) + 40.0 * math.sin(y / 3.0 * pi)) * 2.0 / 3.0
+            ret += (160.0 * math.sin(y / 12.0 * pi) + 320.0 * math.sin(y * pi / 30.0)) * 2.0 / 3.0
+            return ret
+
+        def _transform_lon(x: float, y: float) -> float:
+            ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * math.sqrt(abs(x))
+            ret += (20.0 * math.sin(6.0 * x * pi) + 20.0 * math.sin(2.0 * x * pi)) * 2.0 / 3.0
+            ret += (20.0 * math.sin(x * pi) + 40.0 * math.sin(x / 3.0 * pi)) * 2.0 / 3.0
+            ret += (150.0 * math.sin(x / 12.0 * pi) + 300.0 * math.sin(x / 30.0 * pi)) * 2.0 / 3.0
+            return ret
+
+        dlat = _transform_lat(lon - 105.0, lat - 35.0)
+        dlon = _transform_lon(lon - 105.0, lat - 35.0)
+        radlat = lat / 180.0 * pi
+        magic = math.sin(radlat)
+        magic = 1.0 - ee * magic * magic
+        sqrtmagic = math.sqrt(magic)
+        dlat = (dlat * 180.0) / ((a * (1.0 - ee)) / (magic * sqrtmagic) * pi)
+        dlon = (dlon * 180.0) / (a / sqrtmagic * math.cos(radlat) * pi)
+        return lat - dlat, lon - dlon
+
     def _draw_range_circle_on_map(self: Any, pixmap: QPixmap, lat: float, radius_m: float) -> QPixmap:
         zoom_level = 16.0
         meters_per_pixel = 156543.03392 * math.cos(math.radians(lat)) / (2**zoom_level)
@@ -230,7 +267,8 @@ class ImageMixin:
         if lat is None or lon is None:
             QMessageBox.information(self, "地图预览", "当前活动没有可用坐标，无法显示地图")
             return
-        osm_link = f"https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map=16/{lat:.6f}/{lon:.6f}"
+        osm_lat, osm_lon = self._gcj02_to_wgs84(lat, lon)
+        osm_link = f"https://www.openstreetmap.org/?mlat={osm_lat:.6f}&mlon={osm_lon:.6f}#map=16/{osm_lat:.6f}/{osm_lon:.6f}"
         tencent_key = self.tencent_map_key_input.text().strip()
         if not tencent_key:
             QDesktopServices.openUrl(QUrl(osm_link))
@@ -277,7 +315,6 @@ class ImageMixin:
                         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
                         " (KHTML, like Gecko) Chrome/123.0 Safari/537.36",
                         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                        "Referer": "https://www.openstreetmap.org/",
                     },
                     http2=False,
                 ) as client:
