@@ -2131,3 +2131,88 @@ test('monitor retries status reads before and after an ambiguous submission with
   assert.match(result.message, /复查确认已报名/);
   assert.deepEqual(calls, ['GET','GET','GET','POST','GET','GET'].map(method => [method, 0]));
 });
+
+function loadTimePlaceParser() {
+  return helpers(
+    monitor,
+    'function stripHtmlToText',
+    'function parseDurationMinutes',
+    {},
+    '({ formatCourseActivityTime, formatCoursePlace, formatCourseSignupTime, collectCourseTextFields, findKeywordInFields })',
+  );
+}
+
+test('time/place parser resolves real activity time from Chinese free text (not signup or check-in window)', () => {
+  const p = loadTimePlaceParser();
+  const now = FIXED_NOW;
+  assert.equal(p.formatCourseActivityTime({
+    time_place: '11月28日15:00-17:00\n徐特立图书馆626会议室',
+    sign_start_time: '2026-11-26 12:00',
+    sign_in_start_time: '2026-11-28 14:30:00',
+    sign_out_end_time: '2026-11-29 06:00:00',
+    created_at: '2026-11-20T10:00:00+08:00',
+    activity_start_time: '2026-11-28 14:57:00',
+  }, now), '2026-11-28 15:00-17:00');
+  assert.equal(p.formatCourseActivityTime({
+    time_place: '一、决赛时间\n2026年12月13日（周日）下午14：30\n二、决赛地点\n良乡校区文博中心音乐厅',
+  }, now), '2026-12-13 14:30');
+  assert.equal(p.formatCourseActivityTime({
+    time_place: '活动时间：2026年4月20日（谷雨）上午11点-下午2点\n活动地点：北京理工大学良乡校区北校区行政楼前广场',
+  }, now), '2026-04-20 11:00-14:00');
+  assert.equal(p.formatCourseActivityTime({
+    time_place: '时间：报名截止后的一周时间内。\n地点：线上。',
+    sign_start_time: '2026-12-01 10:00',
+  }, now), '');
+  assert.equal(p.formatCourseSignupTime('0'), '已开放');
+  assert.equal(p.formatCourseSignupTime(0), '已开放');
+  assert.equal(p.formatCourseSignupTime(undefined), '未知');
+});
+
+test('place parser extracts clean venue from structured fields, mixed time_place text, and fences', () => {
+  const p = loadTimePlaceParser();
+  assert.equal(p.formatCoursePlace({ activity_address: '良乡校区文博中心大剧场', time_place: '其它地点' }), '文博中心大剧场');
+  assert.equal(p.formatCoursePlace({ time_place: '时间：2026年12月11日 9:00-12:00\n地点：良乡北校区综合教学楼B109演艺厅' }), '综合教学楼B109演艺厅');
+  assert.equal(p.formatCoursePlace({ time_place: '一、决赛时间\n2026年12月13日（周日）下午14：30\n二、决赛地点\n良乡校区文博中心音乐厅' }), '文博中心音乐厅');
+  assert.equal(p.formatCoursePlace({ time_place: '11月28日15:00-17:00\n徐特立图书馆626会议室' }), '徐特立图书馆626会议室');
+  assert.equal(p.formatCoursePlace({ time_place: '9.28晚理教' }), '理教');
+  assert.equal(p.formatCoursePlace({ time_place: '线上' }), '线上');
+  assert.equal(p.formatCoursePlace({ time_place: '略', sign_in_address: [{ address: '北京理工大学(良乡校区)徐特立图书馆', range: 3000 }] }), '徐特立图书馆');
+  assert.equal(p.formatCoursePlace({ time_place: '1', sign_in_address: [] }), '');
+});
+
+test('place blacklist can match fence address from sign_in_address array objects', () => {
+  const p = loadTimePlaceParser();
+  const course = {
+    id: 7001,
+    title: '普通讲座',
+    time_place: '时间：11月27日（周五）14:30-16:30\n地点：良乡校区东区文萃楼圆形报告厅一层',
+    sign_in_address: [{ address: '北京理工大学(良乡校区)徐特立图书馆', range: 3000 }],
+  };
+  const hit = p.findKeywordInFields(p.collectCourseTextFields(course, 'place'), ['徐特立图书馆']);
+  assert.deepEqual({ ...hit }, { keyword: '徐特立图书馆', field: 'sign_in_address' });
+  const cleaned = p.findKeywordInFields(p.collectCourseTextFields(course, 'place'), ['东区文萃楼圆形报告厅一层']);
+  assert.deepEqual({ ...cleaned }, { keyword: '东区文萃楼圆形报告厅一层', field: 'time_place' });
+});
+
+test('monitor notice renders parsed activity time and clean place instead of raw time_place blob', async () => {
+  const course = {
+    id: 7001,
+    title: ' parsed 课程 ',
+    sign_start_time: '2026-12-15 11:00',
+    time_place: '11月28日15:00-17:00\n徐特立图书馆626会议室',
+    activity_start_time: '2026-11-28 14:57:00',
+    college: '[]', grade: '[]', student_type: '[]',
+  };
+  const result = await runCheckCourses({
+    store: { bit_sc_cache: '{"1":7000}' },
+    httpGet: async (url) => {
+      if (url.includes('/api/course/info/')) return { code: 200, data: { id: 7001, title: 'parsed 课程', approval_status: 1 } };
+      return { code: 200, data: { total: 1, items: [course] } };
+    },
+  });
+  const notice = result.notices.join('\n');
+  assert.match(notice, /🕒 活动时间: 2026-11-28 15:00-17:00/);
+  assert.match(notice, /⏰ 报名时间: 2026-12-15 11:00/);
+  assert.match(notice, /📍 活动地点: 徐特立图书馆626会议室/);
+  assert.doesNotMatch(notice, /11月28日15:00-17:00\n/);
+});

@@ -770,8 +770,12 @@ function normalizeAuthToken(token) {
                                 console.log(`[Monitor][${cat.name}][ID:${course.id}] ${scopeLabel}命中黑名单关键词[${blacklistHit.keyword}]，跳过入列与报名: ${course.title || '未知名称'}`);
                             } else if (isMatch) {
                                 const title = course.title || course.transcript_name || "未知名称";
-                                const signTime = course.sign_start_time || "未知";
-                                const place = course.time_place ? course.time_place.replace(/[\r\n]+/g, " ") : "未知地点";
+                                const detailForDisplay = (courseDetailCache && typeof courseDetailCache.get === "function")
+                                    ? (courseDetailCache.get(String(course.id)) || null) : null;
+                                const displayCourse = detailForDisplay ? Object.assign({}, course, detailForDisplay) : course;
+                                const signTime = formatCourseSignupTime(course.sign_start_time);
+                                const place = formatCoursePlace(displayCourse) || "未知地点";
+                                const activityTime = formatCourseActivityTime(displayCourse, Date.now()) || "时间待公布";
                                 const statusStr = CONFIG.statusMap[status];
                                 
                                 if (isDebug) console.log(`[Debug][${cat.name}][ID:${course.id}] 处理课程: ${title} (New: ${isNew})`);
@@ -840,7 +844,7 @@ function normalizeAuthToken(token) {
                                     
                                     if (isNew && !alreadyHandledAny) {
                                         hasUpdate = true;
-                                        notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n⏰ 报名时间: ${signTime}\n📍 ${place}${listMsg}${autoIdMsg}\n\n`;
+                                        notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n🕒 活动时间: ${activityTime}\n⏰ 报名时间: ${signTime}\n📍 活动地点: ${place}${listMsg}${autoIdMsg}\n\n`;
                                     }
                                     }
                                 } else if (status === 2) {
@@ -958,11 +962,11 @@ function normalizeAuthToken(token) {
                                             const d2 = getDurationIfTime(course);
                                             if (d2 != null) extraDuration = `\n⏱ 时长: ${d2}分钟`;
                                         }
-                                        notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n⏰ 报名时间: ${signTime}\n📍 ${place}${extraDuration}${signupResultMsg}\n\n`;
+                                        notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n🕒 活动时间: ${activityTime}\n⏰ 报名时间: ${signTime}\n📍 活动地点: ${place}${extraDuration}${signupResultMsg}\n\n`;
                                     }
                                 } else if (isNew && !alreadyHandledAny) {
                                     hasUpdate = true;
-                                    notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n⏰ 报名时间: ${signTime}\n📍 ${place}\n\n`;
+                                    notifyMsg += `#${course.id} 【${cat.name} | ${statusStr}】🆕 ${title}\n🕒 活动时间: ${activityTime}\n⏰ 报名时间: ${signTime}\n📍 活动地点: ${place}\n\n`;
                                 }
                             } else {
                                 if (isDebug && isNew) console.log(`[Debug][${cat.name}][ID:${course.id}] 发现新课程(被筛选过滤): ${course.title}`);
@@ -1786,7 +1790,7 @@ function stripHtmlToText(value) {
         return value.map(stripHtmlToText).filter(Boolean).join("\n");
     }
     if (typeof value === "object") {
-        for (const key of ["html", "content", "text", "value", "detail"]) {
+        for (const key of ["html", "content", "text", "value", "detail", "address"]) {
             if (value[key] != null) return stripHtmlToText(value[key]);
         }
         return "";
@@ -1822,8 +1826,17 @@ function collectCourseTextFields(source, scope) {
     const fields = [];
     for (const key of keys) {
         if (!(key in source)) continue;
-        const text = stripHtmlToText(source[key]);
-        if (text) fields.push({ field: key, text });
+        // sign_in_address 是 [{address, range, latitude, longitude}] 围栏数组，需提取 address
+        const text = (scope === "place" && key === "sign_in_address")
+            ? (dektSignInPlace(source[key]) || stripHtmlToText(source[key]))
+            : stripHtmlToText(source[key]);
+        if (!text) continue;
+        fields.push({ field: key, text });
+        // 保留原始文本的同时追加清洗后的地点（去掉学校/校区前缀），避免地点黑名单漏匹配
+        if (scope === "place" && key === "time_place") {
+            const cleaned = dektCleanPlace(dektTimePlace(text));
+            if (cleaned && cleaned !== text) fields.push({ field: key, text: cleaned });
+        }
     }
     return fields;
 }
@@ -2079,6 +2092,702 @@ async function shouldSkipBlacklistedSignup(courseId, title, headers, listScore) 
     if (bodies.length > 0 && !collectCourseTextFields(detail, "body").some(f => f.field !== "summary" && f.field !== "remark")) return "详情无法核实";
     if (places.length > 0 && !collectCourseTextFields(detail, "place").length) return "详情无法核实";
     return null;
+}
+
+// === 活动时间/地点解析（移植自 bit-hub _schedule_grid.html，见 docs/known-pitfalls.md）===
+// 真实活动时间多藏在 time_place/body 自由文本；sign_in_start_time/sign_out_end_time/
+// sign_start_time/duration 是签到/签退窗或报名门槛，不能当活动占用时间。
+var DEKT_BODY_KEYS = [
+  'body', 'detail', 'content', 'description', 'intro', 'course_detail', 'course_content',
+  'activity_detail', 'activity_content', 'summary', 'remark', 'complate_comment'
+];
+var DEKT_INSTRUCTION_RE = /请|注意|随机|即可|结束后|联系|协助|群内|扫码|收集|录入/;
+var DEKT_TEXT_KEYS = ['time_place', 'body', 'content', 'activity_content', 'activity_detail', 'summary', 'remark'];
+var DEKT_ANCHOR_KEYS = [
+  'activity_start_time', 'activity_end_time', 'sign_out_end_time', 'sign_in_start_time',
+  'sign_out_start_time', 'sign_in_end_time', 'created_at'
+];
+var DEKT_CN_CHARS = '零〇一二两三四五六七八九十';
+var DEKT_MER_PAT = '(?:上午|下午|中午|晚上|傍晚|早上|早晨|凌晨|晚|早)';
+var DEKT_SEP_PAT = '(?:[-~～—–－至到])';
+var DEKT_HOUR_PAT = '(?:\\d{1,2}|[' + DEKT_CN_CHARS + ']{1,3})';
+var DEKT_CLOCK_PAT = '\\d{1,2}[:：]\\d{2}(?:[:：]\\d{2})?';
+var DEKT_POINT_PAT = DEKT_HOUR_PAT + '\\s*(?:点|时)(?:\\s*(?:半|' + DEKT_HOUR_PAT + '\\s*分))?';
+var DEKT_ATOM_PAT = '(?:' + DEKT_CLOCK_PAT + '|' + DEKT_POINT_PAT + ')';
+var DEKT_RANGE_RE = new RegExp(
+  '(?:约\\s*)?(?:' +
+    '(?:(' + DEKT_MER_PAT + ')\\s*)?' +
+    '(' + DEKT_HOUR_PAT + ')\\s*' + DEKT_SEP_PAT + '\\s*(?:约\\s*)?' +
+    '(' + DEKT_HOUR_PAT + ')\\s*(?:点|时)(?:\\s*(半|' + DEKT_HOUR_PAT + '\\s*分))?' +
+    '|' +
+    '(?:(' + DEKT_MER_PAT + ')\\s*)?' +
+    '(' + DEKT_ATOM_PAT + ')\\s*(?:约\\s*)?' + DEKT_SEP_PAT + '\\s*(?:约\\s*)?' +
+    '(?:(' + DEKT_MER_PAT + ')\\s*)?' +
+    '(' + DEKT_ATOM_PAT + ')' +
+  ')(?:\\s*约)?', 'g');
+var DEKT_SINGLE_RE = new RegExp(
+  '(?:约\\s*)?(?:(' + DEKT_MER_PAT + ')\\s*)?(' + DEKT_ATOM_PAT + ')(?:\\s*约)?', 'g');
+var DEKT_DATE_RE = new RegExp(
+  '(\\d{4})\\s*年\\s*(\\d{1,2})\\s*月\\s*(\\d{1,2})(?![0-9])\\s*[日号]?' +
+  '|' +
+  '(\\d{4})\\s*[-\\/.]\\s*(\\d{1,2})\\s*[-\\/.]\\s*(\\d{1,2})(?![0-9])' +
+  '|' +
+  '(\\d{1,2})\\s*月\\s*(\\d{1,2})(?![0-9])\\s*[日号]?' +
+  '|' +
+  '(?:周|星期)[一二三四五六日天]\\s*[（(]\\s*(\\d{1,2})\\s*[日号]\\s*[）)]' +
+  '|' +
+  '(\\d{1,2})\\.(\\d{1,2})(?![0-9.])', 'g');
+
+function dektPad2(n) {
+  return (n < 10 ? '0' : '') + n;
+}
+
+function dektFmtMinute(min) {
+  var m = Math.round(Number(min));
+  if (!Number.isFinite(m)) return '';
+  if (m < 0) m = 0;
+  if (m > 1439) m = 1439;
+  return dektPad2(Math.floor(m / 60)) + ':' + dektPad2(m % 60);
+}
+
+// 中文/阿拉伯数字 → 整数 (支持 0-99: 七/两/十/十一/二十三), 非法返回 -1。
+function dektCnNumber(text) {
+  var s = String(text == null ? '' : text).trim();
+  if (!s) return -1;
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  var digits = {
+    '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+    '五': 5, '六': 6, '七': 7, '八': 8, '九': 9
+  };
+  var tenAt = s.indexOf('十');
+  if (tenAt >= 0) {
+    if (s.indexOf('十', tenAt + 1) >= 0) return -1;
+    var left = s.slice(0, tenAt);
+    var right = s.slice(tenAt + 1);
+    var tens = left === '' ? 1 : digits[left];
+    if (tens == null) return -1;
+    var total = tens * 10;
+    if (right !== '') {
+      if (right.length !== 1 || digits[right] == null) return -1;
+      total += digits[right];
+    }
+    return total;
+  }
+  var value = 0;
+  for (var i = 0; i < s.length; i++) {
+    var d = digits[s.charAt(i)];
+    if (d == null) return -1;
+    value = value * 10 + d;
+  }
+  return value;
+}
+
+// 上午/下午等前缀修饰小时: 下午/晚上/傍晚/晚/中午 的 1-11 点 +12; 上午/早/凌晨 的 12 点 → 0。
+function dektApplyMeridiem(hour, word) {
+  if (!word) return hour;
+  if (/^(?:下午|晚上|傍晚|晚|中午)$/.test(word)) {
+    return (hour >= 1 && hour <= 11) ? hour + 12 : hour;
+  }
+  if (/^(?:上午|早上|早晨|早|凌晨)$/.test(word)) {
+    return hour === 12 ? 0 : hour;
+  }
+  return hour;
+}
+
+// 单个时刻 atom → 当日分钟; 非法返回 -1。支持 HH:MM(:SS) 与 H点/时(半|M分) 含中文数字。
+function dektParseTimeAtom(text) {
+  var s = String(text == null ? '' : text).replace(/\s+/g, '');
+  var m = /^(\d{1,2})[:：](\d{1,2})(?:[:：](\d{1,2}))?$/.exec(s);
+  if (m) {
+    var h = parseInt(m[1], 10);
+    var mi = parseInt(m[2], 10);
+    if (m[3] !== undefined && parseInt(m[3], 10) > 59) return -1;
+    if (h > 24 || mi > 59) return -1;
+    if (h === 24 && mi !== 0) return -1;
+    return h * 60 + mi;
+  }
+  var num = '[0-9]{1,2}|[' + DEKT_CN_CHARS + ']{1,3}';
+  var re = new RegExp('^(' + num + ')[点时](?:半|(' + num + ')分)?$');
+  m = re.exec(s);
+  if (!m) return -1;
+  var hh = dektCnNumber(m[1]);
+  var mm = 0;
+  if (/半$/.test(s)) mm = 30;
+  else if (m[2] !== undefined && m[2] !== '') mm = dektCnNumber(m[2]);
+  if (hh < 0 || hh > 24 || mm < 0 || mm > 59) return -1;
+  if (hh === 24 && mm !== 0) return -1;
+  return hh * 60 + mm;
+}
+
+function dektShiftClock(minutes, mer) {
+  if (minutes < 0) return -1;
+  var h = Math.floor(minutes / 60);
+  var mm = minutes % 60;
+  return dektApplyMeridiem(h, mer) * 60 + mm;
+}
+
+// 起始位前一位与匹配首字符同为数字才算粘连 (避免「4.7下午13:00」「2026.6.19上午9:30」被日期末位数字误杀)。
+function dektTimeEdgeOk(s, start, end) {
+  if (start > 0) {
+    var prev = s.charAt(start - 1);
+    if (/[0-9]/.test(prev) && /[0-9]/.test(s.charAt(start))) return false;
+    if ((prev === ':' || prev === '：') && /[0-9]/.test(s.charAt(start - 2))) return false;
+  }
+  if (end < s.length) {
+    var next = s.charAt(end);
+    if (/[0-9]/.test(next)) return false;
+    if ((next === ':' || next === '：') && /[0-9]/.test(s.charAt(end + 1))) return false;
+  }
+  return true;
+}
+
+function dektOverlaps(spans, start, end) {
+  for (var i = 0; i < spans.length; i++) {
+    if (start < spans[i][1] && end > spans[i][0]) return true;
+  }
+  return false;
+}
+
+// 全文时间 token: 区间优先于单点, 单点不与已匹配区间重叠; 按 index 升序。
+// 返回 [{index, end, start, endMin|null}] (当日分钟; 单点 endMin=null)。
+function dektFindTimes(text) {
+  var s = String(text == null ? '' : text);
+  var out = [];
+  var spans = [];
+  var re = new RegExp(DEKT_RANGE_RE.source, 'g');
+  var m, idx, eidx, startMin, endMin, bad, h1, h2, minPart, mer1, mer2, a1, a2;
+  while ((m = re.exec(s)) !== null) {
+    if (m[0] === '') { re.lastIndex++; continue; }
+    idx = m.index;
+    eidx = idx + m[0].length;
+    startMin = -1;
+    endMin = -1;
+    bad = !dektTimeEdgeOk(s, idx, eidx);
+    if (!bad) {
+      if (m[2] !== undefined) {
+        // 小时段: 20-21点 / 9-11点 / 下午2-4点
+        h1 = dektCnNumber(m[2]);
+        h2 = dektCnNumber(m[3]);
+        mer1 = m[1] ? m[1].trim() : '';
+        minPart = 0;
+        if (m[4]) {
+          if (m[4] === '半') minPart = 30;
+          else {
+            minPart = dektCnNumber(m[4].replace(/分/g, '').trim());
+            if (minPart < 0 || minPart > 59) bad = true;
+          }
+        }
+        if (h1 < 0 || h2 < 0 || h1 > 24 || h2 > 24) bad = true;
+        if (!bad) {
+          startMin = dektApplyMeridiem(h1, mer1) * 60;
+          endMin = dektApplyMeridiem(h2, mer1) * 60 + minPart;
+          if (endMin <= startMin && endMin + 720 > startMin && endMin + 720 <= 1440) endMin += 720;
+          if (startMin < 0 || startMin >= 1440 || endMin > 1440 || endMin <= startMin) bad = true;
+        }
+      } else if (m[6] !== undefined) {
+        // 完整时刻区间: 14:10-约16:00 / 下午1:30-3:30 / 14时30分至15时30分
+        mer1 = m[5] ? m[5].trim() : '';
+        mer2 = m[7] ? m[7].trim() : '';
+        a1 = dektParseTimeAtom(m[6]);
+        a2 = dektParseTimeAtom(m[8]);
+        if (a1 < 0 || a2 < 0) bad = true;
+        else {
+          startMin = dektShiftClock(a1, mer1);
+          endMin = dektShiftClock(a2, mer2 || mer1);
+          if (endMin <= startMin && endMin + 720 > startMin && endMin + 720 <= 1440) endMin += 720;
+          if (startMin < 0 || startMin >= 1440 || endMin > 1440 || endMin <= startMin) bad = true;
+        }
+      } else {
+        bad = true;
+      }
+    }
+    if (bad) { re.lastIndex = idx + 1; continue; }
+    out.push({ index: idx, end: eidx, start: startMin, endMin: endMin });
+    spans.push([idx, eidx]);
+  }
+  re = new RegExp(DEKT_SINGLE_RE.source, 'g');
+  var tm, sm;
+  while ((m = re.exec(s)) !== null) {
+    if (m[0] === '') { re.lastIndex++; continue; }
+    idx = m.index;
+    eidx = idx + m[0].length;
+    tm = dektParseTimeAtom(m[2]);
+    if (tm < 0) { re.lastIndex = idx + 1; continue; }
+    if (!dektTimeEdgeOk(s, idx, eidx)) { re.lastIndex = idx + 1; continue; }
+    if (dektOverlaps(spans, idx, eidx)) { re.lastIndex = idx + 1; continue; }
+    sm = dektShiftClock(tm, m[1] ? m[1].trim() : '');
+    if (sm < 0 || sm >= 1440) { re.lastIndex = idx + 1; continue; }
+    out.push({ index: idx, end: eidx, start: sm, endMin: null });
+  }
+  out.sort(function (a, b) { return a.index - b.index; });
+  return out;
+}
+
+function dektValidYmd(y, m, d) {
+  if (!(y >= 1900 && y <= 2999) || !(m >= 1 && m <= 12) || !(d >= 1 && d <= 31)) return null;
+  var dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return { y: y, m: m, d: d, iso: y + '-' + dektPad2(m) + '-' + dektPad2(d) };
+}
+
+// 全文日期 token: 完整日期 / M月D日 / 周X（D日）/ M.D; 校验真实日历, 非法跳过。
+// 返回 [{index, end, y, m, d, iso}] (按 index 升序); 无年份/月日的形态用 anchor 补全。
+function dektFindDates(text, anchor) {
+  var s = String(text == null ? '' : text);
+  var out = [];
+  var re = new RegExp(DEKT_DATE_RE.source, 'g');
+  var m, idx, eidx, prev, y, mo, da, v;
+  while ((m = re.exec(s)) !== null) {
+    if (m[0] === '') { re.lastIndex++; continue; }
+    idx = m.index;
+    eidx = idx + m[0].length;
+    prev = idx > 0 ? s.charAt(idx - 1) : '';
+    if (m[10] !== undefined) {
+      if (/[0-9.]/.test(prev)) continue;
+      if (/^\s*[-~～—–－至到]\s*\d/.test(s.slice(eidx))) continue;
+      if (/(?:^|[^0-9])\d{1,2}\.\d{1,2}\s*[-~～—–－至到]\s*$/.test(s.slice(Math.max(0, idx - 12), idx))) continue;
+      if (!anchor || anchor.y == null) continue;
+      y = anchor.y; mo = +m[10]; da = +m[11];
+    } else if (m[7] !== undefined) {
+      if (/[0-9]/.test(prev)) continue;
+      if (!anchor || anchor.y == null) continue;
+      y = anchor.y; mo = +m[7]; da = +m[8];
+    } else if (m[9] !== undefined) {
+      if (!anchor || anchor.y == null || anchor.m == null) continue;
+      y = anchor.y; mo = anchor.m; da = +m[9];
+    } else if (m[4] !== undefined) {
+      if (/[0-9]/.test(prev)) continue;
+      y = +m[4]; mo = +m[5]; da = +m[6];
+    } else if (m[1] !== undefined) {
+      if (/[0-9]/.test(prev)) continue;
+      y = +m[1]; mo = +m[2]; da = +m[3];
+    } else {
+      continue;
+    }
+    v = dektValidYmd(y, mo, da);
+    if (!v) continue;
+    out.push({ index: idx, end: eidx, y: v.y, m: v.m, d: v.d, iso: v.iso });
+  }
+  return out;
+}
+
+function dektDateFromText(text) {
+  var list = dektFindDates(text, null);
+  if (!list.length) return null;
+  return { y: list[0].y, m: list[0].m, d: list[0].d, iso: list[0].iso };
+}
+
+function dektAnchorDate(row, firstDayMs) {
+  var r = row || {};
+  for (var i = 0; i < DEKT_ANCHOR_KEYS.length; i++) {
+    var d = dektDateFromText(r[DEKT_ANCHOR_KEYS[i]]);
+    if (d) return d;
+  }
+  var ms = Number(firstDayMs);
+  if (Number.isFinite(ms)) {
+    var dt = new Date(ms);
+    var v = dektValidYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+    if (v) return { y: v.y, m: v.m, d: v.d, iso: v.iso };
+  }
+  return null;
+}
+
+// 文本里显式的「(活动)时长约/为 N 分钟」; 只认分钟数, 不读 row.duration(完成门槛)。
+function dektTextDuration(text) {
+  var m = /(?:活动)?时长\s*约?\s*为?\s*(\d+)\s*分钟/.exec(String(text == null ? '' : text));
+  if (!m) return null;
+  var mins = parseInt(m[1], 10);
+  return mins > 0 ? mins : null;
+}
+
+// 文本取时段: 按日期 token 找「该日期之后、下一日期之前」的第一组时间 token;
+// 时间紧邻在日期前 (≤12 字符) 也接受; 截止/报名类行跳过; 跨日连续跨度整段返回 null。
+// 返回 {date:{y,m,d,iso}, startMin, endMin|null}。
+function dektTextSlot(text, anchor) {
+  var raw = String(text == null ? '' : text);
+  if (!raw.trim()) return null;
+  var s = dektStripHtml(raw);
+  if (!s) return null;
+  var dates = dektFindDates(s, anchor);
+  var times = dektFindTimes(s);
+  if (!times.length) return null;
+  if (!dates.length) {
+    if (!anchor || anchor.y == null || anchor.m == null || anchor.d == null) return null;
+    return {
+      date: { y: anchor.y, m: anchor.m, d: anchor.d, iso: anchor.iso },
+      startMin: times[0].start,
+      endMin: times[0].endMin
+    };
+  }
+  var skipRe = /即日起|截止|报名期|打卡期|提交期|提交时间|报名时间|前提交|前完成|前发送|前上传|前将|之前|截至/;
+  function lineAt(pos) {
+    var a = pos;
+    while (a > 0 && s.charAt(a - 1) !== '\n' && s.charAt(a - 1) !== '\r') a--;
+    var b = pos;
+    while (b < s.length && s.charAt(b) !== '\n' && s.charAt(b) !== '\r') b++;
+    return s.slice(a, b);
+  }
+  for (var i = 0; i < dates.length; i++) {
+    var date = dates[i];
+    if (skipRe.test(lineAt(date.index))) continue;
+    var nextIdx = i + 1 < dates.length ? dates[i + 1].index : s.length;
+    var windowTimes = [];
+    for (var j = 0; j < times.length; j++) {
+      if (times[j].index >= date.end && times[j].index < nextIdx) windowTimes.push(times[j]);
+    }
+    if (windowTimes.length) {
+      if (i + 1 < dates.length) {
+        var lastEnd = windowTimes[windowTimes.length - 1].end;
+        var gap = s.slice(lastEnd, nextIdx);
+        if (/^[\s,，、;；:：]*[-~～—–－至到][\s,，、;；:：]*$/.test(gap)) return null;
+      }
+      return {
+        date: { y: date.y, m: date.m, d: date.d, iso: date.iso },
+        startMin: windowTimes[0].start,
+        endMin: windowTimes[0].endMin
+      };
+    }
+    var prevEnd = i > 0 ? dates[i - 1].end : 0;
+    var beforeTimes = [];
+    for (var k = 0; k < times.length; k++) {
+      if (times[k].index >= prevEnd && times[k].end <= date.index) beforeTimes.push(times[k]);
+    }
+    if (beforeTimes.length) {
+      var lastBefore = beforeTimes[beforeTimes.length - 1];
+      if (date.index - lastBefore.end <= 12) {
+        return {
+          date: { y: date.y, m: date.m, d: date.d, iso: date.iso },
+          startMin: beforeTimes[0].start,
+          endMin: beforeTimes[0].endMin
+        };
+      }
+    }
+  }
+  return null;
+}
+
+// 结构化字段 activity_start_time / activity_end_time (ISO 或中文日期时刻); 无钟点返回 null。
+function dektStructuredTime(text) {
+  if (text == null) return null;
+  var s = String(text);
+  if (!s.trim()) return null;
+  var dates = dektFindDates(s, null);
+  if (!dates.length) return null;
+  var date = dates[0];
+  var times = dektFindTimes(s);
+  for (var i = 0; i < times.length; i++) {
+    if (times[i].index >= date.end) {
+      return { iso: date.iso, startMin: times[i].start, endMin: times[i].endMin };
+    }
+  }
+  return null;
+}
+
+// 合并开始/结束并兜底, 返回 {iso,y,m,d,startMin,endMin} 或 null。
+function dektResolveTime(row, firstDayMs) {
+  var r = row || {};
+  var anchor = dektAnchorDate(r, firstDayMs);
+  var slot = null;
+  var slotText = '';
+  for (var i = 0; i < DEKT_TEXT_KEYS.length; i++) {
+    var raw = r[DEKT_TEXT_KEYS[i]];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    var got = dektTextSlot(raw, anchor);
+    if (got) { slot = got; slotText = raw; break; }
+  }
+  var startMin = -1;
+  var iso = '';
+  var y = 0, m = 0, d = 0;
+  var endMin = null;
+  if (slot) {
+    startMin = slot.startMin;
+    iso = slot.date.iso;
+    y = slot.date.y; m = slot.date.m; d = slot.date.d;
+    if (slot.endMin != null && slot.endMin > startMin) endMin = slot.endMin;
+  } else {
+    var st = dektStructuredTime(r.activity_start_time);
+    if (!st) return null;
+    startMin = st.startMin;
+    iso = st.iso;
+    var parts = iso.split('-');
+    y = parseInt(parts[0], 10);
+    m = parseInt(parts[1], 10);
+    d = parseInt(parts[2], 10);
+    if (st.endMin != null && st.endMin > startMin) endMin = st.endMin;
+  }
+  if (!Number.isFinite(startMin) || startMin < 0) return null;
+  if (endMin == null) {
+    var endSt = dektStructuredTime(r.activity_end_time);
+    if (endSt && endSt.iso === iso) {
+      var eb = (endSt.endMin != null && endSt.endMin > startMin) ? endSt.endMin : endSt.startMin;
+      if (eb > startMin) endMin = eb;
+    }
+  }
+  if (endMin == null) {
+    var dur = slotText ? dektTextDuration(dektStripHtml(slotText)) : null;
+    if (dur == null) {
+      for (var j = 0; j < DEKT_TEXT_KEYS.length; j++) {
+        var tx = r[DEKT_TEXT_KEYS[j]];
+        if (typeof tx !== 'string' || !tx.trim()) continue;
+        var dv = dektTextDuration(dektStripHtml(tx));
+        if (dv != null) { dur = dv; break; }
+      }
+    }
+    if (dur != null && dur > 0) endMin = startMin + dur;
+  }
+  if (endMin == null) {
+    var so = dektStructuredTime(r.sign_out_start_time);
+    if (so && so.iso === iso && so.startMin > startMin) endMin = so.startMin;
+  }
+  if (endMin == null) endMin = startMin + 120;
+  endMin = Math.min(endMin, 1439);
+  if (endMin <= startMin) endMin = Math.min(startMin + 60, 1439);
+  return { iso: iso, y: y, m: m, d: d, startMin: startMin, endMin: endMin };
+}
+
+// 分钟 → 浮点节位 (0..N+1): 每节等权、节内线性插值、空档归下一节起点;
+// 末节按真实起止 (官方作息表 20:10-20:55), 20:55 之后映射到新增的「晚间」行 [N, N+1]
+// (20:55-22:30), 不再把 20:10-24:00 压进末节行。
+function dektPositiveId(value) {
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < 1) return '';
+    return String(value);
+  }
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value.trim())) return value.trim();
+  return '';
+}
+
+function dektActivityId(row) {
+  var r = row || {};
+  return dektPositiveId(r.course_id) || dektPositiveId(r.id);
+}
+
+function dektCleanFragment(text) {
+  return String(text || '')
+    .replace(/^(?:打卡地点|地点|位置)\s*[:：]\s*/, '')
+    .replace(/^[;；,，\s]+|[;；。．\s]+$/g, '')
+    .trim();
+}
+
+function dektAcceptPlace(fragment, raw) {
+  var text = dektCleanFragment(fragment);
+  if (!text || text === String(raw || '').trim()) return '';
+  if (DEKT_INSTRUCTION_RE.test(text)) return '';
+  return text;
+}
+
+function dektSignInPlace(value) {
+  var list = [];
+  if (Array.isArray(value)) list = value;
+  else if (value && typeof value === 'object') list = [value];
+  var parts = [];
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    if (typeof item.address !== 'string' || !item.address.trim()) continue;
+    parts.push(item.address.trim());
+  }
+  return parts.join('、');
+}
+
+function dektIsTimeLine(line) {
+  var s = String(line || '').replace(/：/g, ':');
+  if (/^\s*(?:时间|活动时间|活动开始|开始时间)\s*:/.test(s)) return true;
+  if (/\d{1,2}:\d{2}\s*[-~～至到]\s*(?:约\s*)?\d{1,2}:\d{2}/.test(s)) return true;
+  if (/\d{4}-\d{1,2}-\d{1,2}/.test(s) && /\d{1,2}:\d{2}/.test(s)) return true;
+  return false;
+}
+
+function dektRestAfterClock(raw) {
+  var s = String(raw == null ? '' : raw).replace(/：/g, ':');
+  var re = /(?:^|[^0-9:])\d{1,2}:\d{2}(?::\d{2})?(?![0-9:])/g;
+  var m, last = null;
+  while ((m = re.exec(s))) last = m;
+  if (!last) return '';
+  return s.slice(last.index + last[0].length);
+}
+
+function dektTimePlace(text) {
+  if (text == null) return '';
+  var raw = String(text);
+  if (!raw.trim()) return '';
+  var labeled = /(?:打卡地点|地点|位置)\s*[:：]\s*([^\n\r;；]*)/g;
+  var hit;
+  while ((hit = labeled.exec(raw))) {
+    var named = dektAcceptPlace(hit[1], raw);
+    if (named) return named;
+  }
+  var lines = raw.split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
+  var timeIdx = -1;
+  for (var i = 0; i < lines.length; i++) {
+    if (dektIsTimeLine(lines[i])) { timeIdx = i; break; }
+  }
+  if (timeIdx >= 0) {
+    for (var j = timeIdx + 1; j < lines.length; j++) {
+      if (DEKT_INSTRUCTION_RE.test(lines[j])) continue;
+      var next = dektAcceptPlace(lines[j], raw);
+      if (next) return next;
+    }
+  }
+  return dektAcceptPlace(dektRestAfterClock(raw), raw);
+}
+
+// 地点清洗: 去掉学校/校区前缀与空括号, 保留真正的位置名 (文博中心大剧院、东区、理教105 等)。
+function dektCleanPlace(text) {
+  var s = String(text == null ? '' : text).trim();
+  if (!s) return '';
+  s = s.replace(/（/g, '(').replace(/）/g, ')');
+  s = s.replace(/北京理工大学|北理工/g, '');
+  s = s.replace(/(?:良乡|中关村|房山)校区/g, '');
+  s = s.replace(/北校区/g, '');
+  s = s.replace(/\(\s*\)/g, '');
+  s = s.replace(/\s+/g, ' ').trim();
+  while (s.charAt(0) === '(' && s.charAt(s.length - 1) === ')' && s.indexOf('(', 1) === -1) {
+    s = s.slice(1, -1).trim();
+  }
+  s = s.replace(/^[\s,，、;；:：\-—]+|[\s,，、;；:：\-—]+$/g, '');
+  return s;
+}
+
+function dektPlace(row) {
+  var r = row || {};
+  var raw = '';
+  if (typeof r.activity_address === 'string' && r.activity_address.trim()) raw = r.activity_address.trim();
+  var cleaned = dektCleanPlace(raw);
+  if (cleaned) return cleaned;
+  // sign_in_address 常只是校区级地理围栏 (北京理工大学(良乡校区)); 清洗后为空则回退正文地点。
+  cleaned = dektCleanPlace(dektSignInPlace(r.sign_in_address));
+  if (cleaned) return cleaned;
+  return dektCleanPlace(dektTimePlace(r.time_place));
+}
+
+function dektWindowText(start, end) {
+  var a = start == null ? '' : String(start).trim();
+  var b = end == null ? '' : String(end).trim();
+  if (a && b) return a + ' – ' + b;
+  return a || b;
+}
+
+function dektCompletionLabel(flag) {
+  var text = String(flag == null ? '' : flag).trim().toLowerCase();
+  if (text === 'time') return '打卡';
+  if (text === 'complate' || text === 'complete') return '提交作品';
+  return '';
+}
+
+function dektStripHtml(text) {
+  var s = String(text == null ? '' : text);
+  s = s.replace(/<script[\s\S]*?<\/script>/gi, '');
+  s = s.replace(/<style[\s\S]*?<\/style>/gi, '');
+  s = s.replace(/<br\s*\/?>/gi, '\n');
+  s = s.replace(/<\/p>/gi, '\n');
+  s = s.replace(/<[^>]*>/g, '');
+  s = s.replace(/&nbsp;/gi, ' ');
+  s = s.replace(/&lt;/gi, '<');
+  s = s.replace(/&gt;/gi, '>');
+  s = s.replace(/&quot;/gi, '"');
+  s = s.replace(/&#39;|&apos;/gi, "'");
+  s = s.replace(/&amp;/gi, '&');
+  s = s.replace(/[ \t]+\n/g, '\n');
+  s = s.replace(/\n{3,}/g, '\n\n');
+  return s.trim();
+}
+
+function dektBodyText(detail) {
+  var d = detail || {};
+  for (var i = 0; i < DEKT_BODY_KEYS.length; i++) {
+    var raw = d[DEKT_BODY_KEYS[i]];
+    if (typeof raw !== 'string') continue;
+    var text = dektStripHtml(raw);
+    if (text) return text;
+  }
+  return '';
+}
+
+// 通知展示用：只输出真实活动时间（无显式区间不编造结束时刻）。
+function formatCourseActivityTime(row, nowMs) {
+    const r = row || {};
+    const anchor = dektAnchorDate(r, nowMs == null ? Date.now() : nowMs);
+    for (const key of DEKT_TEXT_KEYS) {
+        const raw = r[key];
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        const got = dektTextSlot(raw, anchor);
+        if (got) {
+            const start = got.date.iso + " " + dektFmtMinute(got.startMin);
+            return got.endMin != null && got.endMin > got.startMin
+                ? start + "-" + dektFmtMinute(got.endMin)
+                : start;
+        }
+    }
+    const st = dektStructuredTime(r.activity_start_time);
+    if (st) {
+        const start = st.iso + " " + dektFmtMinute(st.startMin);
+        if (st.endMin != null && st.endMin > st.startMin) return start + "-" + dektFmtMinute(st.endMin);
+        const en = dektStructuredTime(r.activity_end_time);
+        if (en && en.iso === st.iso) {
+            const eb = en.endMin != null && en.endMin > st.startMin ? en.endMin : en.startMin;
+            if (eb > st.startMin) return start + "-" + dektFmtMinute(eb);
+        }
+        return start;
+    }
+    return "";
+}
+
+// 通知展示用：结构化地址 -> time_place 文本提取 -> 纯地点行兜底 -> 签到围栏兜底（围栏常只是校区级）。
+var SC_PLACE_PLACEHOLDER_RE = /^(?:略|无|待定|暂无|未知|1|0|\/|-|—|~|。|、|,|，|\s)+$/i;
+
+function scCleanPlace(text) {
+    return dektCleanPlace(String(text == null ? "" : text).replace(/良乡(?:北|南|东|西)?校区/g, ""));
+}
+
+function scStripPlaceLabel(text) {
+    return String(text || "")
+        .replace(/^(?:[一二三四五六七八九十]+[、.．]\s*)?(?:(?:决赛|活动|打卡)?地点|位置)\s*[:：]?\s*/, "")
+        .replace(/^[\s,，、;；:：]+|[\s,，、;；:：]+$/g, "")
+        .trim();
+}
+
+function scPlaceFromLine(line) {
+    let text = String(line || "").trim();
+    if (!text || DEKT_INSTRUCTION_RE.test(text)) return "";
+    text = scStripPlaceLabel(text);
+    if (!text) return "";
+    const now = new Date();
+    const dates = dektFindDates(text, { y: now.getFullYear(), m: now.getMonth() + 1 });
+    const times = dektFindTimes(text);
+    let cut = 0;
+    for (const d of dates) if (d.end > cut) cut = d.end;
+    for (const t of times) if (t.end > cut) cut = t.end;
+    if (cut > 0) text = text.slice(cut).replace(/^[\s,，、;；:：]+/, "").trim();
+    text = text.replace(/^(?:上午|下午|晚上|中午|早上|傍晚|凌晨|晚|早)\s*/, "");
+    if (!text || DEKT_INSTRUCTION_RE.test(text) || SC_PLACE_PLACEHOLDER_RE.test(text)) return "";
+    if (dektFindTimes(text).length || dektFindDates(text, null).length) return "";
+    return scCleanPlace(text);
+}
+
+function formatCoursePlace(row) {
+    const r = row || {};
+    const address = scCleanPlace(typeof r.activity_address === "string" ? r.activity_address : "");
+    if (address && !SC_PLACE_PLACEHOLDER_RE.test(address)) return address;
+    const raw = typeof r.time_place === "string" ? dektStripHtml(r.time_place) : "";
+    const fromText = scStripPlaceLabel(scCleanPlace(dektTimePlace(raw)));
+    if (fromText && !SC_PLACE_PLACEHOLDER_RE.test(fromText)) return fromText;
+    if (raw) {
+        for (const line of raw.split(/\r?\n/)) {
+            const got = scPlaceFromLine(line);
+            if (got) return got;
+        }
+    }
+    const fence = scCleanPlace(dektSignInPlace(r.sign_in_address));
+    return SC_PLACE_PLACEHOLDER_RE.test(fence) ? "" : fence;
+}
+
+// 报名时间展示：0 表示已开放。
+function formatCourseSignupTime(value) {
+    if (value === 0 || (typeof value === "string" && value.trim() === "0")) return "已开放";
+    if (value === undefined || value === null) return "未知";
+    const text = String(value).trim();
+    return text || "未知";
 }
 
 function parseDurationMinutes(value) {
