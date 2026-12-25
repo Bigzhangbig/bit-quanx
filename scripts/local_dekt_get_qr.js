@@ -173,6 +173,25 @@ if (!fs.existsSync(CONFIG.saveDir)) {
                         
                         console.log(timeMsg);
 
+                        // 现场统计
+                        const signInCount = (info && info.sign_in_count != null) ? info.sign_in_count : '未知';
+                        const signOutCount = (info && info.sign_out_count != null) ? info.sign_out_count : '未知';
+                        console.log(`现场统计: 已签到 ${signInCount}, 已签退 ${signOutCount}`);
+
+                        // 计数闸门：已签到/已签退人数为 0 时不出码
+                        if (inTimeRange) {
+                            const nowGate = new Date();
+                            const inSignOutWindow = signOutStart && signOutEnd && nowGate >= signOutStart && nowGate <= signOutEnd;
+                            const gateType = (isSignOut || inSignOutWindow) ? '签退' : '签到';
+                            const countKey = gateType === '签退' ? 'sign_out_count' : 'sign_in_count';
+                            const rawCount = info ? info[countKey] : null;
+                            const gateCount = (rawCount === null || rawCount === undefined || rawCount === '') ? null : Number(rawCount);
+                            if (gateCount === 0) {
+                                console.log(`🚫 跳过生成二维码：${gateType}人数为 0（${countKey}=0）`);
+                                inTimeRange = false;
+                            }
+                        }
+
                         if (inTimeRange) {
                             try {
                                 // 1. 保存图片

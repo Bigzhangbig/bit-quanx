@@ -74,6 +74,7 @@ from .config import AppConfig, load_config, save_config
 from .constants import CATEGORIES, SIGN_ACTIONS_ENABLED, SIGN_DISABLED_MESSAGE, STATUS_MAP
 from .ics_exporter import export_events_to_ics_file
 from .qrcode_dialog import QRCodeDialog
+from .sign_confirm import confirm_sign_action
 from .worker import Worker
 
 
@@ -680,21 +681,23 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
 
         course_id = int(course_id_text)
         insecure = self.tls_insecure_checkbox.isChecked()
-        self._set_status(f"正在执行 {action}（课程 {course_id}）...")
-        worker = Worker(self._run_sign_action_task, token, course_id, action, fallback_obj, insecure)
-        worker.signals.done.connect(self._on_sign_action_done)
+        # 第一阶段：后台拉取活动详情（窗口/坐标/现场统计），不提交打卡
+        self._set_status(f"正在获取活动信息（课程 {course_id}）...")
+        worker = Worker(self._prepare_sign_action_task, token, course_id, action, fallback_obj, insecure)
+        worker.signals.done.connect(self._on_sign_action_ready)
         self.pool.start(worker)
 
-    def _run_sign_action_task(
+    def _prepare_sign_action_task(
         self,
         token: str,
         course_id: int,
         action: str,
         fallback_obj: dict[str, Any],
         insecure: bool,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """第一阶段：拉取活动详情并校验窗口/坐标，不提交打卡。"""
         if not SIGN_ACTIONS_ENABLED:
-            return False, SIGN_DISABLED_MESSAGE
+            return False, SIGN_DISABLED_MESSAGE, {}
 
         _ok_info, _msg_info, info = get_checkin_info(
             token=token,
@@ -714,14 +717,14 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
                 str(merged.get("sign_in_start_time") or ""),
                 str(merged.get("sign_in_end_time") or ""),
             ):
-                return False, "当前不在签到时间窗口"
+                return False, "当前不在签到时间窗口", merged
         elif action == "signOut":
             if not self._within_window(
                 now,
                 str(merged.get("sign_out_start_time") or ""),
                 str(merged.get("sign_out_end_time") or ""),
             ):
-                return False, "当前不在签退时间窗口"
+                return False, "当前不在签退时间窗口", merged
 
         address = ""
         lat = None
@@ -733,7 +736,7 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
             lon = addr_arr[0].get("longitude")
 
         if lat is None or lon is None:
-            return False, "未找到可用打卡坐标"
+            return False, "未找到可用打卡坐标", merged
 
         if not address:
             address = self._first_non_empty(merged, ["sign_place", "checkin_location", "place", "location"])
@@ -742,14 +745,61 @@ class MainWindow(CalendarMixin, MonitorMixin, ImageMixin, DetailMixin, Activitie
             latitude_value = float(lat)
             longitude_value = float(lon)
         except (TypeError, ValueError):
-            return False, "打卡坐标格式无效"
+            return False, "打卡坐标格式无效", merged
+
+        return True, "OK", {
+            "course_id": course_id,
+            "action": action,
+            "address": address,
+            "latitude": latitude_value,
+            "longitude": longitude_value,
+            "info": merged,
+            "title": str(merged.get("title") or merged.get("course_title") or ""),
+        }
+
+    def _on_sign_action_ready(self, result: tuple[bool, str, dict[str, Any]]) -> None:
+        """第一阶段完成：弹确认窗口，用户确认后才提交打卡。"""
+        ok, msg, context = result
+        if not ok:
+            self._set_status(msg)
+            return
+
+        action = str(context.get("action") or "signIn")
+        label = "签到" if action == "signIn" else "签退"
+        info = context.get("info") if isinstance(context.get("info"), dict) else {}
+        title = str(context.get("title") or "")
+        course_id = int(context.get("course_id") or 0)
+
+        confirmed = confirm_sign_action(self, course_id, label, title, info)
+        if not confirmed:
+            self._set_status(f"已取消{label}（未提交打卡请求）")
+            return
+
+        token = self.token_input.text().strip()
+        insecure = self.tls_insecure_checkbox.isChecked()
+        self._set_status(f"正在执行 {label}（课程 {course_id}）...")
+        worker = Worker(self._submit_sign_action_task, token, course_id, action, context, insecure)
+        worker.signals.done.connect(self._on_sign_action_done)
+        self.pool.start(worker)
+
+    def _submit_sign_action_task(
+        self,
+        token: str,
+        course_id: int,
+        action: str,
+        context: dict[str, Any],
+        insecure: bool,
+    ) -> tuple[bool, str]:
+        """第二阶段：用户已确认，提交打卡请求。"""
+        if not SIGN_ACTIONS_ENABLED:
+            return False, SIGN_DISABLED_MESSAGE
 
         ok_sign, sign_msg = submit_sign_action(
             token=token,
             course_id=course_id,
-            address=address,
-            latitude=latitude_value,
-            longitude=longitude_value,
+            address=str(context.get("address") or ""),
+            latitude=float(context.get("latitude")),
+            longitude=float(context.get("longitude")),
             timeout=12.0,
             insecure_tls=insecure,
         )

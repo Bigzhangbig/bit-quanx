@@ -70,3 +70,41 @@ test('关闭总开关时不联网', async () => {
   assert.deepEqual(requests, []);
   assert.ok(logs.some(line => line.includes('已暂时禁用')));
 });
+
+// ====== 计数闸门：已签到/已签退人数为 0 时禁止提交 ======
+test('签到：已签到人数为 0 时禁止签到，不发起 POST', async () => {
+  const {requests, logs} = await run({...enter, sign_in_count: 0}, '2995');
+  assert.equal(requests.filter(r => r.method === 'POST').length, 0, logs.join('\n'));
+  assert.ok(logs.some(line => line.includes('已跳过签到')), logs.join('\n'));
+  assert.ok(logs.some(line => line.includes('sign_in_count=0')), logs.join('\n'));
+});
+
+test('签到：已签到人数大于 0 时允许签到', async () => {
+  const {requests, logs} = await run({...enter, sign_in_count: 12}, '2995');
+  assert.equal(requests.filter(r => r.method === 'POST').length, 1, logs.join('\n'));
+  assert.ok(logs.some(line => line.includes('开始执行签到')));
+});
+
+test('签退：已签退人数为 0 时禁止签退，不发起 POST', async () => {
+  const {requests, logs} = await run({...leave, sign_out_count: 0}, '2995');
+  assert.equal(requests.filter(r => r.method === 'POST').length, 0, logs.join('\n'));
+  assert.ok(logs.some(line => line.includes('已跳过签退')), logs.join('\n'));
+  assert.ok(logs.some(line => line.includes('sign_out_count=0')), logs.join('\n'));
+});
+
+test('签退：已签退人数大于 0 时允许签退', async () => {
+  const {requests, logs} = await run({...leave, sign_out_count: 47}, '2995');
+  assert.equal(requests.filter(r => r.method === 'POST').length, 1, logs.join('\n'));
+  assert.ok(logs.some(line => line.includes('开始执行签退')));
+});
+
+test('计数为字符串 "0" 时同样禁止', async () => {
+  const {requests, logs} = await run({...enter, sign_in_count: '0'}, '2995');
+  assert.equal(requests.filter(r => r.method === 'POST').length, 0, logs.join('\n'));
+  assert.ok(logs.some(line => line.includes('已跳过签到')), logs.join('\n'));
+});
+
+test('计数字段缺失时不拦截（不误伤）', async () => {
+  const {requests, logs} = await run(enter, '2995');
+  assert.equal(requests.filter(r => r.method === 'POST').length, 1, logs.join('\n'));
+});

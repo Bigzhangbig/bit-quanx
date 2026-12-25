@@ -45,6 +45,7 @@ from .calendar_utils import (
 )
 from .constants import CATEGORIES, SIGN_ACTIONS_ENABLED, SIGN_DISABLED_MESSAGE
 from .ics_exporter import export_events_to_ics_file
+from .sign_confirm import confirm_sign_action, sign_action_label
 from .worker import Worker
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -65,14 +66,23 @@ def _parse_upstream_time(value: object) -> datetime | None:
 
 
 def _within_sign_window(info: object) -> bool:
-    """是否落在签到时间窗内。上游没给窗口信息时放行，交给上游判定。"""
+    """是否落在签到或签退时间窗内。上游没给窗口信息时放行，交给上游判定。"""
     if not isinstance(info, dict):
         return True
-    start = _parse_upstream_time(info.get("sign_in_start_time"))
-    end = _parse_upstream_time(info.get("sign_in_end_time"))
-    if start is None or end is None:
-        return True
-    return start <= datetime.now(_SHANGHAI) <= end
+    now = datetime.now(_SHANGHAI)
+    has_window = False
+    for start_key, end_key in (
+        ("sign_in_start_time", "sign_in_end_time"),
+        ("sign_out_start_time", "sign_out_end_time"),
+    ):
+        start = _parse_upstream_time(info.get(start_key))
+        end = _parse_upstream_time(info.get(end_key))
+        if start is None or end is None:
+            continue
+        has_window = True
+        if start <= now <= end:
+            return True
+    return not has_window
 
 
 class CalendarMixin:
@@ -245,7 +255,7 @@ class CalendarMixin:
         return cancel_course(token, course_id, 12.0, insecure)
 
     def on_calendar_checkin(self: Any, course_id: int) -> None:
-        """日历打卡（签到/签退）。"""
+        """日历打卡（签到/签退）：先取详情，确认后才提交。"""
         if not SIGN_ACTIONS_ENABLED:
             QMessageBox.information(self, "提示", SIGN_DISABLED_MESSAGE)
             return
@@ -255,14 +265,14 @@ class CalendarMixin:
             QMessageBox.warning(self, "提示", "Token 为空")
             return
 
-        self._set_status(f"正在打卡活动 {course_id}...")
+        self._set_status(f"正在获取活动 {course_id} 的打卡信息...")
         insecure = self.tls_insecure_checkbox.isChecked()
-        worker = Worker(self._do_checkin, token, course_id, insecure)
-        worker.signals.done.connect(self._on_calendar_checkin_done)
+        worker = Worker(self._prepare_checkin, token, course_id, insecure)
+        worker.signals.done.connect(self._on_calendar_checkin_ready)
         self.pool.start(worker)
 
-    def _do_checkin(self: Any, token: str, course_id: int, insecure: bool) -> tuple[bool, str, dict]:
-        """执行打卡。"""
+    def _prepare_checkin(self: Any, token: str, course_id: int, insecure: bool) -> tuple[bool, str, dict]:
+        """第一阶段：拉取打卡信息并校验窗口/坐标，不提交打卡。"""
         if not SIGN_ACTIONS_ENABLED:
             return False, SIGN_DISABLED_MESSAGE, {}
 
@@ -271,7 +281,7 @@ class CalendarMixin:
             return False, f"获取打卡信息失败: {msg}", {}
 
         if not _within_sign_window(checkin_info):
-            return False, "当前不在签到时间窗口", checkin_info
+            return False, "当前不在签到/签退时间窗口", checkin_info
 
         # 获取打卡地点
         addresses = checkin_info.get("sign_in_address", [])
@@ -280,11 +290,61 @@ class CalendarMixin:
 
         address_obj = addresses[0]
         address = address_obj.get("address", "")
-        latitude = float(address_obj.get("latitude", 0))
-        longitude = float(address_obj.get("longitude", 0))
+        try:
+            latitude = float(address_obj.get("latitude", 0))
+            longitude = float(address_obj.get("longitude", 0))
+        except (TypeError, ValueError):
+            return False, "打卡坐标格式无效", checkin_info
 
-        ok, msg = submit_sign_action(token, course_id, address, latitude, longitude, 12.0, insecure)
-        return ok, msg, checkin_info
+        return True, "OK", {
+            "course_id": course_id,
+            "address": address,
+            "latitude": latitude,
+            "longitude": longitude,
+            "info": checkin_info,
+            "title": str(checkin_info.get("title") or checkin_info.get("course_title") or ""),
+        }
+
+    def _on_calendar_checkin_ready(self: Any, result: tuple) -> None:
+        """第一阶段完成：弹确认窗口，用户确认后才提交打卡。"""
+        if not isinstance(result, tuple) or len(result) != 3:
+            self._set_status("打卡失败: 返回结果格式异常")
+            return
+
+        ok, msg, context = result
+        if not ok:
+            self._set_status(f"打卡失败: {msg}")
+            return
+
+        info = context.get("info") if isinstance(context.get("info"), dict) else {}
+        label = sign_action_label(info)
+        title = str(context.get("title") or "")
+        course_id = int(context.get("course_id") or 0)
+
+        confirmed = confirm_sign_action(self, course_id, label, title, info)
+        if not confirmed:
+            self._set_status(f"已取消{label}（未提交打卡请求）")
+            return
+
+        token = self.token_input.text().strip()
+        insecure = self.tls_insecure_checkbox.isChecked()
+        self._set_status(f"正在执行{label}（活动 {course_id}）...")
+        worker = Worker(self._submit_checkin, token, course_id, context, insecure)
+        worker.signals.done.connect(self._on_calendar_checkin_done)
+        self.pool.start(worker)
+
+    def _submit_checkin(self: Any, token: str, course_id: int, context: dict, insecure: bool) -> tuple[bool, str, dict]:
+        """第二阶段：用户已确认，提交打卡请求。"""
+        ok, msg = submit_sign_action(
+            token,
+            course_id,
+            str(context.get("address") or ""),
+            float(context.get("latitude")),
+            float(context.get("longitude")),
+            12.0,
+            insecure,
+        )
+        return ok, msg, context.get("info") if isinstance(context.get("info"), dict) else {}
 
     def _on_calendar_checkin_done(self: Any, result: tuple) -> None:
         """打卡完成回调。"""

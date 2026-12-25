@@ -295,6 +295,7 @@ function showCourseLog(courseId, title, info, meta) {
     console.log(`时长: ${meta.duration != null ? meta.duration : '未知'}`);
     console.log(`签到窗口: ${siWin ? '是' : '否'}${info.sign_in_start_time ? ` (${info.sign_in_start_time} - ${info.sign_in_end_time})` : ''}`);
     console.log(`签退窗口: ${soWin ? '是' : '否'}${info.sign_out_start_time ? ` (${info.sign_out_start_time} - ${info.sign_out_end_time})` : ''}`);
+    console.log(`现场统计: 已签到 ${info.sign_in_count != null ? info.sign_in_count : '未知'}, 已签退 ${info.sign_out_count != null ? info.sign_out_count : '未知'}`);
     console.log(`----------------------------------------------`);
 }
 
@@ -494,8 +495,44 @@ async function doSignIn(courseId, lat, lon, address, headers, typeStr, courseTit
     }
 }
 
+// 计数闸门：已签到/已签退人数为 0 时禁止提交本次打卡。
+// 计数来自 /api/transcript/checkIn/info：签到看 sign_in_count，签退看 sign_out_count。
+// 字段缺失/非数字时视为“未知”，不拦截（避免接口结构变化时全线拒签）。
+function checkCountGate(info, typeStr) {
+    const key = typeStr === '签退' ? 'sign_out_count' : 'sign_in_count';
+    const raw = (info && info[key] != null) ? info[key] : null;
+    if (raw === null || raw === '') {
+        return { blocked: false, key: key, count: null };
+    }
+    const count = Number(raw);
+    if (!Number.isFinite(count)) {
+        return { blocked: false, key: key, count: null };
+    }
+    if (count > 0) {
+        return { blocked: false, key: key, count: count };
+    }
+    return {
+        blocked: true,
+        key: key,
+        count: count,
+        reason: `${typeStr}人数为 0（${key}=0），已禁止本次${typeStr}`
+    };
+}
+
 async function executeSign(courseId, info, headers, typeStr, courseTitle, options = {}) {
     const skipDelay = !!(options && options.skipDelay);
+
+    // 提交前先过计数闸门
+    const gate = checkCountGate(info, typeStr);
+    if (gate.blocked) {
+        const signInCount = (info && info.sign_in_count != null) ? info.sign_in_count : '未知';
+        const signOutCount = (info && info.sign_out_count != null) ? info.sign_out_count : '未知';
+        console.log(`🚫 已跳过${typeStr}：${gate.reason}`);
+        console.log(`   现场统计: 已签到 ${signInCount}, 已签退 ${signOutCount}`);
+        notify($.name, `已跳过${typeStr}`, `课程: ${courseTitle}\n原因: ${gate.reason}\n已签到: ${signInCount} | 已签退: ${signOutCount}`);
+        return;
+    }
+
     console.log(`🚀 开始执行${typeStr}...`);
     // 获取位置信息
     if (info.sign_in_address && info.sign_in_address.length > 0) {

@@ -35,6 +35,8 @@ const CONFIG = {
     listUrl: "https://qcbldekt.bit.edu.cn/api/course/list/my?page=1&limit=200",
     // 课程详情 REST 接口（含时长/签到签退时间等）
     courseInfoUrlRest: "https://qcbldekt.bit.edu.cn/api/course/info/",
+    // 签到现场统计接口（含 sign_in_count / sign_out_count 等计数）
+    checkInInfoUrl: "https://qcbldekt.bit.edu.cn/api/transcript/checkIn/info",
     // 我的课程列表：使用新路径（旧路径保留在代码兜底处理中）
     myCourseListUrl: "https://qcbldekt.bit.edu.cn/api/course/list/my?page=1&limit=200",
     // 现场签到码使用 /event/，活动详情的 course_qrcode 返回的是 /second/。
@@ -472,6 +474,24 @@ async function processItems(items, headers, openUrl) {
         if (now >= deadlineTs) {
             debugLog(`[courseInfo] 跳过 id=${id}：已过截止时间 ${actionDeadline}`);
             return null;
+        }
+
+        // 计数闸门：已签到/已签退人数为 0 时不提示、不出码
+        try {
+            const ci = await httpGet(`${CONFIG.checkInInfoUrl}?course_id=${id}`, headers);
+            if (ci && ci.code === 200 && ci.data) {
+                const cd = ci.data;
+                const actionType = isSignIn ? '签到' : '签退';
+                const countKey = isSignIn ? 'sign_in_count' : 'sign_out_count';
+                const raw = cd[countKey];
+                const cnt = (raw === null || raw === undefined || raw === '') ? null : Number(raw);
+                if (cnt === 0) {
+                    log(`[countGate] 跳过 id=${id}：${actionType}人数为 0（${countKey}=0）`);
+                    return null;
+                }
+            }
+        } catch (e) {
+            log(`[countGate] 获取现场统计失败（不拦截）: ${e}`);
         }
 
         let category = null;
