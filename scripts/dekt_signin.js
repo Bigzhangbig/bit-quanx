@@ -6,7 +6,7 @@
  *
  * [task_local]
  * # 签到脚本 (默认关闭，需手动运行或开启)
- * 0 8-22/1 * * * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_signin.js, tag=第二课堂签到, enabled=false
+ * 0 8-22/1 * * * https://github.com/Bigzhangbig/bit-quanx/raw/refs/heads/main/scripts/dekt_signin.js, tag=第二课堂签到, enabled=false
  */
 
 // MD5 实现（用于签名）

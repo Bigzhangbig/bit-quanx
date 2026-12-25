@@ -4,8 +4,8 @@
  * 描述：监听第二课堂小程序和社会实践平台的网络请求，自动提取并保存 Token、JSESSIONID 和 Headers。
  * 
  * [rewrite_local]
- * ^https:\/\/qcbldekt\.bit\.edu\.cn\/api\/user\/info url script-request-header https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_cookie.js
- * ^https:\/\/xsshsj\.bit\.edu\.cn\/ url script-request-header https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_cookie.js
+ * ^https:\/\/qcbldekt\.bit\.edu\.cn\/api\/user\/info url script-request-header https://github.com/Bigzhangbig/bit-quanx/raw/refs/heads/main/scripts/dekt_cookie.js
+ * ^https:\/\/xsshsj\.bit\.edu\.cn\/ url script-request-header https://github.com/Bigzhangbig/bit-quanx/raw/refs/heads/main/scripts/dekt_cookie.js
  * 
  * [mitm]
  * hostname = qcbldekt.bit.edu.cn, xsshsj.bit.edu.cn

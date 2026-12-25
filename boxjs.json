@@ -2,13 +2,13 @@
   "id": "bit_dekt_quanx",
   "name": "北理工第二课堂助手",
   "author": "@Bigzhangbig",
-  "icon": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/BIT.png",
-  "repo": "https://github.com/Bigzhangbig/bit-dekt-quanx",
+  "icon": "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/BIT.png",
+  "repo": "https://github.com/Bigzhangbig/bit-quanx",
   "onInstall": {
     "title": "安装重写规则 - Install Rewrite Rules",
     "message": "是否自动安装仓库内的 Quantumult X 重写配置？（当前脚本仅支持 Quantumult X）",
     "install": {
-      "QuanX": "quantumult-x:///add-resource?remote-resource=%7B%22rewrite_remote%22%3A%5B%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fdekt_rewrite.snippet%22%2C%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-dekt-quanx%2Fmain%2Fcard_rewrite.snippet%22%5D%7D"
+      "QuanX": "quantumult-x:///add-resource?remote-resource=%7B%22rewrite_remote%22%3A%5B%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-quanx%2Fmain%2Fdekt_rewrite.snippet%22%2C%22https%3A%2F%2Fraw.githubusercontent.com%2FBigzhangbig%2Fbit-quanx%2Fmain%2Fcard_rewrite.snippet%22%5D%7D"
     }
   },
   "apps": [
@@ -363,29 +363,29 @@
         }
       ],
       "author": "@Bigzhangbig",
-      "repo": "https://github.com/Bigzhangbig/bit-dekt-quanx",
+      "repo": "https://github.com/Bigzhangbig/bit-quanx",
       "icons": [
-        "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/BIT.png",
-        "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/BIT.png"
+        "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/BIT.png",
+        "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/BIT.png"
       ]
       ,
       "scripts": [
         {
           "name": "取消报名 - Unenroll",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_unenroll.js",
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/dekt_unenroll.js",
           "desc": "手动填写的取消报名课程ID优先；未填写时，仅当自动记录的最后一次成功报名课程（键：bit_sc_last_signup）带有与当前账号匹配的 user_id，才会回退用该记录取消报名；取消成功后会自动将该课程ID添加到课程黑名单（键：bit_sc_blacklist），并清除本次使用的取消课程ID、移除待报名列表中该课程（仅当前账号的行）。"
         },
         {
           "name": "签到 - Sign In",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_signin.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/dekt_signin.js"
         },
         {
           "name": "我的活动 - My Activities",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_my_activities.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/dekt_my_activities.js"
         },
         {
           "name": "监控 - Monitor",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/dekt_monitor.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/dekt_monitor.js"
         }
       ]
     },
@@ -419,15 +419,15 @@
         }
       ],
       "author": "@Bigzhangbig",
-      "repo": "https://github.com/Bigzhangbig/bit-dekt-quanx",
+      "repo": "https://github.com/Bigzhangbig/bit-quanx",
       "icons": [
-        "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/BIT.png",
-        "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/BIT.png"
+        "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/BIT.png",
+        "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/BIT.png"
       ],
       "scripts": [
         {
           "name": "查询余额 - Query Balance",
-          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/card_balance.js"
+          "script": "https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/card_balance.js"
         }
       ]
     },
@@ -503,7 +503,7 @@
         }
       ],
       "author": "@Bigzhangbig",
-      "repo": "https://github.com/Bigzhangbig/bit-dekt-quanx"
+      "repo": "https://github.com/Bigzhangbig/bit-quanx"
     }
   ],
   "boxjs": {

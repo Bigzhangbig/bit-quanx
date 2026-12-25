@@ -7,7 +7,7 @@
  * 超过上限的任务留在待报名列表，等待下一轮 cron（每 30 分钟一轮，会重新分类并继续接力）。
  *
  * [task_local]
- * 0,30 * * * * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_signup.js, tag=第二课堂报名, enabled=true
+ * 0,30 * * * * https://github.com/Bigzhangbig/bit-quanx/raw/refs/heads/main/scripts/dekt_signup.js, tag=第二课堂报名, enabled=true
  */
 
 const $ = new Env("北理工第二课堂-自动报名");

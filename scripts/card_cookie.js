@@ -5,9 +5,9 @@
  * 
  * 推荐规则（QuanX）：
  * [rewrite_local]
- * ^https:\/\/dkykt\.info\.bit\.edu\.cn\/(home\/(openDingtalkLoginNew|openDingTalkHomePage|getUseridBindIdserialNew|queryUserFunciton|queryUserMessage)|myaccount\/querywechatUserLastInfo|selftrade\/(openQueryCardSelfTrade|queryCardSelfTradeList)) url script-request-header https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/card_cookie.js
- * ^https:\/\/dkykt\.info\.bit\.edu\.cn\/(home\/(openDingtalkLoginNew|openDingTalkHomePage|getUseridBindIdserialNew|queryUserFunciton|queryUserMessage)|myaccount\/querywechatUserLastInfo|selftrade\/(openQueryCardSelfTrade|queryCardSelfTradeList)) url script-response-header https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/card_cookie.js
- * ^https:\/\/dkykt\.info\.bit\.edu\.cn\/(home\/(openDingtalkLoginNew|openDingTalkHomePage|getUseridBindIdserialNew|queryUserFunciton|queryUserMessage)|myaccount\/querywechatUserLastInfo|selftrade\/(openQueryCardSelfTrade|queryCardSelfTradeList)) url script-response-body https://raw.githubusercontent.com/Bigzhangbig/bit-dekt-quanx/main/scripts/card_cookie.js
+ * ^https:\/\/dkykt\.info\.bit\.edu\.cn\/(home\/(openDingtalkLoginNew|openDingTalkHomePage|getUseridBindIdserialNew|queryUserFunciton|queryUserMessage)|myaccount\/querywechatUserLastInfo|selftrade\/(openQueryCardSelfTrade|queryCardSelfTradeList)) url script-request-header https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/card_cookie.js
+ * ^https:\/\/dkykt\.info\.bit\.edu\.cn\/(home\/(openDingtalkLoginNew|openDingTalkHomePage|getUseridBindIdserialNew|queryUserFunciton|queryUserMessage)|myaccount\/querywechatUserLastInfo|selftrade\/(openQueryCardSelfTrade|queryCardSelfTradeList)) url script-response-header https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/card_cookie.js
+ * ^https:\/\/dkykt\.info\.bit\.edu\.cn\/(home\/(openDingtalkLoginNew|openDingTalkHomePage|getUseridBindIdserialNew|queryUserFunciton|queryUserMessage)|myaccount\/querywechatUserLastInfo|selftrade\/(openQueryCardSelfTrade|queryCardSelfTradeList)) url script-response-body https://raw.githubusercontent.com/Bigzhangbig/bit-quanx/main/scripts/card_cookie.js
  * 
  * [mitm]
  * hostname = dkykt.info.bit.edu.cn

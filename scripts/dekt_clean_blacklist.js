@@ -3,7 +3,7 @@
  * 作者：Gemini for User
  * 描述：自动移除黑名单中已结束/已取消的课程ID
  * [task_local]
- * 0 3 * * * https://github.com/Bigzhangbig/bit-dekt-quanx/raw/refs/heads/main/scripts/dekt_clean_blacklist.js, tag=清理黑名单, enabled=true
+ * 0 3 * * * https://github.com/Bigzhangbig/bit-quanx/raw/refs/heads/main/scripts/dekt_clean_blacklist.js, tag=清理黑名单, enabled=true
  */
 
 const $ = new Env("北理工第二课堂-清理黑名单");
