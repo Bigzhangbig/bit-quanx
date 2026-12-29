@@ -139,9 +139,19 @@ test('minimum score filters new and previously seen upcoming activities without 
 });
 
 test('minimum score gates fresh and pickup attempts using only the public list', async () => {
-  for (const pickup of [false, true]) {
-    const store = { ...prefs([]), bit_sc_min_score: '4', bit_sc_pickup_mode: String(pickup),
-      bit_sc_cache: pickup ? '{"1":50}' : '{"1":40}' };
+  const offStore = { ...prefs([]), bit_sc_min_score: '4', bit_sc_pickup_mode: 'false', bit_sc_cache: '{"1":40}' };
+  const offRun = await run('monitor', offStore, {
+    list: stage => stage === 2 ? ['3', null, '5', '4'].map((score, i) => ({
+      id: 41 + i, score, surplus: 1, sign_start_time: NOW - 60000,
+    })) : [],
+    detail: id => reply({ id, score: '2' }),
+  });
+  assert.deepEqual(offRun.posts, []);
+  assert.deepEqual(offRun.reads.filter(url => url.startsWith('/api/course/info/')), []);
+  assert.equal(offRun.reads.filter(url => url === '/api/course/status').length, 0);
+
+  for (const cache of ['{"1":40}', '{"1":50}']) {
+    const store = { ...prefs([]), bit_sc_min_score: '4', bit_sc_pickup_mode: 'true', bit_sc_cache: cache };
     const { posts, reads } = await run('monitor', store, {
       list: stage => stage === 2 ? ['3', null, '5', '4'].map((score, i) => ({
         id: 41 + i, score, surplus: 1, sign_start_time: NOW - 60000,

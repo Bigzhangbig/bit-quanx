@@ -353,7 +353,7 @@ test('token expiry mid-run saves advanced cache and sends accumulated notice fir
   const err401 = new Error('HTTP 401');
   err401.status = 401;
   const result = await runCheckCourses({
-    store: { bit_sc_cache: '{"1":8000}' },
+    store: { bit_sc_cache: '{"1":8000}', bit_sc_pickup_mode: 'true' },
     httpGet: async (url) => {
       const status = Number(new URL(url).searchParams.get('sign_status'));
       if (status === 2) throw err401;
@@ -496,6 +496,7 @@ function httpError(status, body) {
 test('transient detail failure defers notification and water; next round verifies and fresh-signups within 24h', async () => {
   const store0 = {
     bit_sc_cache: '{"1":3000}',
+    bit_sc_pickup_mode: 'true',
     bit_sc_blacklist_body_keywords: '研讨会',
   };
   const row = courseRow(7001, { title: '待核实活动' });
@@ -621,7 +622,7 @@ test('cross-page duplicate rows are processed, notified and signed up only once'
   const page1 = [dup, ...Array.from({ length: 19 }, (_, i) => courseRow(9001 + i))];
   const page2 = [dup, courseRow(8999)];
   const result = await runCheckCourses({
-    store: { bit_sc_cache: '{"1":8000}' },
+    store: { bit_sc_cache: '{"1":8000}', bit_sc_pickup_mode: 'true' },
     httpGet: async (url) => {
       if (url.includes('/api/course/info/')) {
         const id = Number(url.split('/').pop());
@@ -1285,7 +1286,7 @@ test('M1 direct signup: transient detail failure defers to pending, no POST, wat
 });
 
 test('M3 pending entry migrates status1->status2 without residue blocking water', async () => {
-  const store0 = { bit_sc_cache: '{"1":9000}', bit_sc_blacklist_body_keywords: '研讨会' };
+  const store0 = { bit_sc_cache: '{"1":9000}', bit_sc_pickup_mode: 'true', bit_sc_blacklist_body_keywords: '研讨会' };
   const row1 = courseRow(9501, { title: '跨状态活动' });
   const round1 = await runCheckCourses({
     store: store0,
@@ -1361,7 +1362,7 @@ test('M5 status1->status2 activity notifies new-course only once but keeps fresh
   assert.match(round1.notices.join('\n'), /迁移通知活动/, 'round1 (status1) notifies new course');
   assert.deepEqual(round1.signedUp, []);
 
-  const store2 = { ...round1.store };
+  const store2 = { ...round1.store, bit_sc_pickup_mode: 'true' };
   delete store2.bit_sc_auto_blacklist_categories;
   const round2 = await runCheckCourses({
     store: store2,

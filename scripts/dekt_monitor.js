@@ -157,9 +157,9 @@ async function checkCourses() {
     const originalQueue = readSignupQueue();
     const queuedIds = new Set((originalQueue || []).filter(Boolean).map(row => String(row.id)));
     const token = $.getdata(CONFIG.tokenKey);
-    const isDebug = $.getdata(CONFIG.debugKey) === "true";
-    const isPickupMode = $.getdata(CONFIG.pickupKey) === "true";
-    const isNotifyNoUpdate = $.getdata(CONFIG.notifyNoUpdateKey) === "true";
+    const isDebug = String($.getdata(CONFIG.debugKey) || "false").trim().toLowerCase() === "true";
+    const isPickupMode = String($.getdata(CONFIG.pickupKey) || "false").trim().toLowerCase() === "true";
+    const isNotifyNoUpdate = String($.getdata(CONFIG.notifyNoUpdateKey) || "false").trim().toLowerCase() === "true";
     const randomDelay = parseInt($.getdata(CONFIG.delayKey) || "0");
     
     // 动态获取微信小程序跳转链接，失败时直接跳转微信
@@ -221,7 +221,6 @@ async function checkCourses() {
     }
     // Debug 输出解析结果，帮助排查用户输入格式
     try {
-        const isDebug = $.getdata(CONFIG.debugKey) === "true";
         if (isDebug) {
             console.log(`[Debug] 自动报名栏目黑名单解析: ids=${JSON.stringify(blacklistAutoCategoryIds)}, names=${JSON.stringify(blacklistAutoCategoryNames)}`);
         }
@@ -734,8 +733,8 @@ function normalizeAuthToken(token) {
                         );
                         const isCategoryAllowedForAuto = categoriesVerified && !isCategoryBlacklisted;
                         const isPickupTarget = isPickupMode && status === 2 && surplus > 0 && isCategoryAllowedForAuto;
-                        // 抢新保护：仅在该栏目已有历史缓存、发现新 ID 且报名在 24h 内刚开放时自动抢报；首次运行/长期活动不自动报
-                        const isFreshSignupTarget = status === 2 && oldWaters[2] > 0 && isNew && isRecentlyStartedSignup(course, Date.now());
+                        // 抢新保护：仅在开启捡漏模式、该栏目已有历史缓存、发现新 ID 且报名在 24h 内刚开放时自动抢报；未开捡漏/首次运行/长期活动绝不自动报
+                        const isFreshSignupTarget = isPickupMode && status === 2 && oldWaters[2] > 0 && isNew && isRecentlyStartedSignup(course, Date.now());
 
                         let transientUnverified = false;
                         let transientPendingLine = null; // 瞬时待核实通知行文案（详情瞬时失败用默认行；占位锁/报名状态未知用专用行）
@@ -853,7 +852,7 @@ function normalizeAuthToken(token) {
                                     // 已有报名策略不变，实际写入还须通过个人状态预检。
                                     if (!originalQueue || queuedIds.has(String(course.id))) {
                                         signupResultMsg = "\n待报名列表中的活动由报名脚本处理";
-                                    } else if (isCategoryAllowedForAuto && (isPickupTarget || isFreshSignupTarget)) {
+                                    } else if (isPickupMode && isCategoryAllowedForAuto && (isPickupTarget || isFreshSignupTarget)) {
                                         const triggerLabel = isPickupTarget ? "捡漏模式" : "新发布活动";
                                         const logResult = message => console.log(`[Monitor][${cat.name}][ID:${course.id}] ${message}`);
                                         async function runWithSignupLog(action) {
@@ -951,7 +950,7 @@ function normalizeAuthToken(token) {
                                     } else if (!isCategoryAllowedForAuto) {
                                         signupResultMsg = `\n⚠️ 在自动报名栏目黑名单中，跳过自动报名`;
                                     } else if (!isPickupMode) {
-                                        signupResultMsg = `\n⚠️ 未开启捡漏且非24小时内新开放，跳过自动报名`;
+                                        signupResultMsg = `\n⚠️ 未开启捡漏模式，跳过自动报名`;
                                     }
                                     
                                     if (isNew && !transientUnverified && !directTerminal && !budgetAbortCourse && !alreadyHandledAny) {

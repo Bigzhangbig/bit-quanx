@@ -217,6 +217,7 @@ test('monitor checkCourses skips unapproved, title-blacklisted, and body-blackli
   const store = {
     bit_sc_token: 'fixture',
     bit_sc_cache: '{"1": 200}',
+    bit_sc_pickup_mode: 'true',
     bit_sc_blacklist_keywords: '活动奖励',
     bit_sc_blacklist_body_keywords: '研讨会',
     bit_sc_blacklist_place_keywords: '沙河',
@@ -477,28 +478,33 @@ test('isRecentlyStartedSignup accepts only courses whose signup opened within 24
   assert.equal(isRecentlyStartedSignup({}, FIXED_NOW), false);
 });
 
-test('with pickup disabled, only new courses opened within 24h auto-signup; first-run and long-running ones never do', async () => {
+test('with pickup disabled, monitor never auto-signs ongoing courses (including newly opened ones)', async () => {
   const fresh = {id: 3010, title: '刚开放报名', sign_start_time: '2026-12-15 11:00', college: '[]', grade: '[]', student_type: '[]'};
   const dayOld = {id: 3011, title: '昨天已开放', sign_start_time: '2026-12-14 10:00', college: '[]', grade: '[]', student_type: '[]'};
   const longRunning = {id: 2182, title: '红色传承·烽火宣行', sign_start_time: '2026-10-20 12:00', college: '[]', grade: '[]', student_type: '[]'};
 
-  // 首次运行（无缓存）：即使 1 小时前刚开放，也不自动报名存量活动，但要建立缓存并通知
+  // 首次运行（无缓存）：不自动报名存量活动，但要建立缓存并通知
   const firstRun = await runMonitorCheckCourses({ongoing: [fresh]});
   assert.deepEqual(firstRun.signedUp, []);
   assert.deepEqual(JSON.parse(firstRun.store.bit_sc_cache), {'1': {'1': 0, '2': 3010}});
   assert.match(firstRun.notices.join('\n'), /刚开放报名/);
 
-  // 已有缓存 + 关闭捡漏：只自动报 24h 内新开放的；新出现在列表但早已开放的老活动仅通知不报名
-  const normal = await runMonitorCheckCourses({
-    store: {bit_sc_cache: '{"1": 3000}'},
-    ongoing: [fresh, dayOld, {...longRunning, id: 3012}],
-  });
-  assert.deepEqual(normal.signedUp, [3010]);
-  assert.ok(normal.logs.some(l => l.includes('尝试自动报名(新发布活动)')));
-  assert.match(normal.notices.join('\n'), /昨天已开放/);
-  assert.match(normal.notices.join('\n'), /红色传承/);
-  assert.match(normal.notices.join('\n'), /未开启捡漏且非24小时内新开放/);
-  assert.deepEqual(JSON.parse(normal.store.bit_sc_cache), {'1': {'1': 3000, '2': 3012}});
+  // 已有缓存 + 关闭捡漏（缺省或 false）：即使是 24h 内新开放的活动也绝不自动报名，仅通知并推进缓存
+  for (const mode of [undefined, 'false']) {
+    const store = {bit_sc_cache: '{"1": 3000}'};
+    if (mode !== undefined) store.bit_sc_pickup_mode = mode;
+    const normal = await runMonitorCheckCourses({
+      store,
+      ongoing: [fresh, dayOld, {...longRunning, id: 3012}],
+    });
+    assert.deepEqual(normal.signedUp, []);
+    assert.ok(!normal.logs.some(l => l.includes('尝试自动报名(新发布活动)')));
+    assert.match(normal.notices.join('\n'), /刚开放报名/);
+    assert.match(normal.notices.join('\n'), /昨天已开放/);
+    assert.match(normal.notices.join('\n'), /红色传承/);
+    assert.match(normal.notices.join('\n'), /未开启捡漏模式，跳过自动报名/);
+    assert.deepEqual(JSON.parse(normal.store.bit_sc_cache), {'1': {'1': 3000, '2': 3012}});
+  }
 
   // 缓存停在 2100 时遇到长期活动 2182：不自动报名，但仍推进缓存
   const staleCache = await runMonitorCheckCourses({
@@ -508,6 +514,14 @@ test('with pickup disabled, only new courses opened within 24h auto-signup; firs
   assert.deepEqual(staleCache.signedUp, []);
   assert.match(staleCache.notices.join('\n'), /红色传承/);
   assert.deepEqual(JSON.parse(staleCache.store.bit_sc_cache), {'1': {'1': 2100, '2': 2182}});
+
+  // 已有缓存 + 开启捡漏：24h 内新开放活动按新发布活动自动报名
+  const freshPickup = await runMonitorCheckCourses({
+    store: {bit_sc_cache: '{"1": 3000}', bit_sc_pickup_mode: 'true'},
+    ongoing: [fresh],
+  });
+  assert.deepEqual(freshPickup.signedUp, [3010]);
+  assert.ok(freshPickup.logs.some(l => l.includes('尝试自动报名(新发布活动)')));
 
   // 已有缓存 + 开启捡漏：进行中有名额的老活动仍按捡漏自动报名
   const pickup = await runMonitorCheckCourses({
